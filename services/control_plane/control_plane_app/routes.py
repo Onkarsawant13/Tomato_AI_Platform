@@ -1,11 +1,16 @@
+import asyncio
 import hmac
 import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
+import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from redis.exceptions import RedisError
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from tomato_shared.budgets import current_budget_period, inr_to_micro_inr, micro_inr_to_inr_str
 from tomato_shared.db import get_session
@@ -32,9 +37,10 @@ from tomato_shared.schemas import (
     GovernanceUpdateRequest,
     PromptCreateRequest,
     PromptPromoteRequest,
+    PublicDemoChatRequest,
     RoutingPolicyRequest,
 )
-from tomato_shared.security import create_api_key
+from tomato_shared.security import create_api_key, hash_api_key, secure_hash_matches
 from tomato_shared.semantic_cache import get_cache_analytics
 from tomato_shared.settings import get_settings
 from tomato_shared.tracing import (
@@ -302,6 +308,374 @@ async def create_eval_team(
 @router.get("/api/eval/providers")
 async def eval_providers() -> dict[str, list[str]]:
     return {"providers": ["gemini", "groq"]}
+
+
+# ---------------------------------------------------------------------------
+# Public Demo Portal APIs (strictly rate-limited, zero private data exposed)
+# ---------------------------------------------------------------------------
+
+_demo_concurrency = asyncio.Semaphore(2)
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:64]
+    if request.client and request.client.host:
+        return request.client.host[:64]
+    return "unknown"
+
+
+async def _consume_public_quota(
+    request: Request,
+    *,
+    bucket: str,
+    limit: int,
+    window_seconds: int,
+) -> tuple[bool, int]:
+    """Atomic Redis fixed-window counter. Fails closed if Redis is unavailable."""
+    resilience = getattr(request.app.state, "resilience", None)
+    redis = getattr(resilience, "redis", None)
+    if redis is None:
+        raise HTTPException(status_code=503, detail="Rate-limit coordination unavailable")
+    try:
+        count = int(await redis.incr(bucket))
+        if count == 1:
+            await redis.expire(bucket, window_seconds)
+        if count > limit:
+            ttl = max(1, int(await redis.ttl(bucket)))
+            return False, ttl
+        return True, max(0, limit - count)
+    except RedisError as exc:
+        raise HTTPException(status_code=503, detail="Rate-limit coordination unavailable") from exc
+
+
+@router.get("/api/public/demo/status")
+async def public_demo_status() -> dict[str, object]:
+    settings = get_settings()
+    return {
+        "status": "ok",
+        "providers": list(ACTIVE_PROVIDERS),
+        "live_demo_enabled": bool(settings.hackathon_demo_api_key),
+        "eval_hooks_enabled": bool(settings.enable_eval_hooks),
+        "limits": {
+            "demo_rpm_per_ip": getattr(settings, "demo_chat_per_ip_rpm", 5),
+            "demo_global_hourly": getattr(settings, "demo_chat_global_hourly_limit", 60),
+            "demo_max_output_tokens": getattr(settings, "demo_max_output_tokens", 256),
+            "self_service_keys_per_ip_hourly": getattr(settings, "demo_key_per_ip_hourly_limit", 2),
+            "self_service_key_ttl_hours": getattr(settings, "demo_key_ttl_hours", 24),
+            "self_service_key_rpm": 5,
+            "self_service_key_budget_inr": "2.00",
+            "self_service_key_token_budget": 10000,
+        },
+    }
+
+
+@router.post("/api/public/demo/key", status_code=201)
+async def create_public_demo_key(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    """Self-service restricted demo API key (isolated team, strict Redis quotas, 24h expiry)."""
+    settings = get_settings()
+    ip = _client_ip(request)
+    ip_ok, ip_wait = await _consume_public_quota(
+        request,
+        bucket=f"tomato:demo:key:ip:{ip}",
+        limit=getattr(settings, "demo_key_per_ip_hourly_limit", 2),
+        window_seconds=3600,
+    )
+    if not ip_ok:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Demo key limit reached for your client. Retry in {ip_wait}s.",
+            headers={"Retry-After": str(ip_wait)},
+        )
+    global_ok, global_wait = await _consume_public_quota(
+        request,
+        bucket="tomato:demo:key:global",
+        limit=getattr(settings, "demo_key_global_daily_limit", 50),
+        window_seconds=86400,
+    )
+    if not global_ok:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily global demo key limit reached. Retry in {global_wait}s.",
+            headers={"Retry-After": str(global_wait)},
+        )
+
+    ttl_hours = getattr(settings, "demo_key_ttl_hours", 24)
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=ttl_hours)
+    raw_key, key_hash, key_prefix = create_api_key(settings.api_key_pepper)
+    team = Team(
+        name=f"demo-{uuid.uuid4().hex[:12]}",
+        rpm_limit=5,
+        budget_inr=Decimal("2"),
+        token_budget=10_000,
+        blocked_topics=["medical advice", "insider trading"],
+    )
+    session.add(team)
+    await session.flush()
+    session.add(
+        ApiKey(
+            team_id=team.id,
+            key_hash=key_hash,
+            key_prefix=key_prefix,
+            expires_at=expires_at,
+        )
+    )
+    session.add(RoutingPolicy(team_id=team.id, route="default", strategy="cheapest"))
+    await session.commit()
+    return {
+        "team_name": team.name,
+        "key_prefix": key_prefix,
+        "api_key": raw_key,
+        "rpm_limit": 5,
+        "budget_inr": "2.000000",
+        "token_budget": 10_000,
+        "expires_at": expires_at.isoformat(),
+    }
+
+
+@router.post("/api/public/demo/chat")
+async def public_demo_chat(
+    body: PublicDemoChatRequest,
+    request: Request,
+) -> dict[str, object]:
+    """Restricted public demo chat routed strictly through Tomato Gateway using server-side demo key."""
+    settings = get_settings()
+    demo_key = settings.hackathon_demo_api_key
+    if not demo_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Public live demo key is not configured yet. Run scripts/provision_demo_team.py on the server or use the Developer Portal with a demo key.",
+        )
+
+    ip = _client_ip(request)
+    ip_ok, ip_wait = await _consume_public_quota(
+        request,
+        bucket=f"tomato:demo:chat:ip:{ip}",
+        limit=getattr(settings, "demo_chat_per_ip_rpm", 5),
+        window_seconds=60,
+    )
+    if not ip_ok:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Public demo rate limit reached ({getattr(settings, 'demo_chat_per_ip_rpm', 5)} req/min). Retry in {ip_wait}s.",
+            headers={"Retry-After": str(ip_wait)},
+        )
+    global_ok, global_wait = await _consume_public_quota(
+        request,
+        bucket="tomato:demo:chat:global",
+        limit=getattr(settings, "demo_chat_global_hourly_limit", 60),
+        window_seconds=3600,
+    )
+    if not global_ok:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Hourly public demo quota exhausted. Retry in {global_wait}s.",
+            headers={"Retry-After": str(global_wait)},
+        )
+
+    if _demo_concurrency.locked():
+        raise HTTPException(status_code=429, detail="Public demo is busy; please retry in a moment.")
+
+    max_tokens = getattr(settings, "demo_max_output_tokens", 256)
+    gateway_url = f"{settings.gateway_internal_url.rstrip('/')}/v1/chat/completions"
+    async with _demo_concurrency:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                gateway_url,
+                headers={
+                    "Authorization": f"Bearer {demo_key}",
+                    "X-Tomato-Route": body.route,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": body.model,
+                    "messages": [{"role": "user", "content": body.message}],
+                    "max_completion_tokens": max_tokens,
+                    "stream": False,
+                },
+            )
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
+    data = resp.json()
+    content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    return {
+        "content": content,
+        "provider": resp.headers.get("X-Tomato-Served-Provider"),
+        "model": resp.headers.get("X-Tomato-Served-Model") or data.get("model"),
+        "cache": resp.headers.get("X-Tomato-Cache") or "miss",
+        "request_id": resp.headers.get("X-Tomato-Request-Id"),
+        "usage": data.get("usage"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Developer Portal APIs (team-scoped strictly from validated Bearer API key)
+# ---------------------------------------------------------------------------
+
+async def _authenticate_team_key(
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> tuple[Team, ApiKey]:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="A valid team Bearer API key is required")
+    raw_key = authorization[7:].strip()
+    if not raw_key or len(raw_key) > 256:
+        raise HTTPException(status_code=401, detail="A valid team Bearer API key is required")
+    digest = hash_api_key(raw_key, get_settings().api_key_pepper)
+    api_key = await session.scalar(
+        select(ApiKey)
+        .options(selectinload(ApiKey.team))
+        .where(ApiKey.key_hash == digest, ApiKey.revoked.is_(False))
+    )
+    if api_key is None or not secure_hash_matches(digest, api_key.key_hash):
+        raise HTTPException(status_code=401, detail="Invalid or revoked team API key")
+    if api_key.expires_at is not None:
+        exp = api_key.expires_at if api_key.expires_at.tzinfo else api_key.expires_at.replace(tzinfo=timezone.utc)
+        if exp <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=401, detail="Team API key has expired")
+    return api_key.team, api_key
+
+
+@router.get("/api/team/me")
+async def team_me(
+    request: Request,
+    auth: tuple[Team, ApiKey] = Depends(_authenticate_team_key),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    """Return authenticated team's own profile, quotas, cache rate, and latency summary."""
+    team, api_key = auth
+    settings = get_settings()
+    period = current_budget_period(mode=getattr(settings, "budget_period", "monthly"))
+    limiter = getattr(request.app.state, "budget_limiter", None)
+    snap = {
+        "spent_micro_inr": 0,
+        "reserved_micro_inr": 0,
+        "conservative_hold_micro_inr": 0,
+        "spent_tokens": 0,
+        "reserved_tokens": 0,
+        "conservative_hold_tokens": 0,
+    }
+    if limiter is not None:
+        try:
+            await limiter.ensure_hydrated(session, team.id, period)
+            snap = await limiter.snapshot(team.id, period)
+        except RedisError:
+            pass
+
+    budget_micro = inr_to_micro_inr(team.budget_inr)
+    used_micro = snap["spent_micro_inr"] + snap["reserved_micro_inr"] + snap["conservative_hold_micro_inr"]
+    remaining_micro = max(0, budget_micro - used_micro) if budget_micro is not None else None
+    used_tokens = snap["spent_tokens"] + snap["reserved_tokens"] + snap["conservative_hold_tokens"]
+    remaining_tokens = max(0, team.token_budget - used_tokens) if team.token_budget is not None else None
+
+    traces = (
+        await session.scalars(
+            select(TraceRecord)
+            .where(TraceRecord.team_id == team.id)
+            .order_by(desc(TraceRecord.created_at))
+            .limit(200)
+        )
+    ).all()
+    lats = [t.total_latency_ms for t in traces if t.total_latency_ms is not None]
+    cache_stats = await get_cache_analytics(session, team_id=team.id)
+
+    return {
+        "team_id": str(team.id),
+        "team_name": team.name,
+        "key_prefix": api_key.key_prefix,
+        "key_expires_at": api_key.expires_at.isoformat() if api_key.expires_at else None,
+        "rpm_limit": team.rpm_limit,
+        "budget_period": period,
+        "budget_inr": micro_inr_to_inr_str(budget_micro),
+        "remaining_inr": micro_inr_to_inr_str(remaining_micro),
+        "spent_reference_inr": micro_inr_to_inr_str(snap["spent_micro_inr"]),
+        "token_budget": team.token_budget,
+        "remaining_tokens": remaining_tokens,
+        "spent_tokens": snap["spent_tokens"],
+        "requests_made": len(traces),
+        "p50_latency_ms": compute_percentile(lats, 50),
+        "cache_hit_rate": cache_stats["hit_rate"],
+        "eval_hooks_enabled": bool(settings.enable_eval_hooks),
+        "cost_basis": "reference",
+    }
+
+
+@router.get("/api/team/traces")
+async def team_own_traces(
+    status: str | None = Query(default=None),
+    provider: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    auth: tuple[Team, ApiKey] = Depends(_authenticate_team_key),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, list[dict[str, object]]]:
+    team, _ = auth
+    stmt = select(TraceRecord).where(TraceRecord.team_id == team.id)
+    if status:
+        stmt = stmt.where(TraceRecord.status == status)
+    if provider:
+        stmt = stmt.where(TraceRecord.provider == provider)
+    rows = (await session.scalars(stmt.order_by(desc(TraceRecord.created_at)).limit(limit))).all()
+    return {
+        "traces": [
+            {
+                "request_id": r.request_id,
+                "route": r.route,
+                "policy": r.policy,
+                "provider": r.provider,
+                "model": r.model,
+                "status": r.status,
+                "status_code": r.status_code,
+                "total_latency_ms": r.total_latency_ms,
+                "input_tokens": r.input_tokens,
+                "output_tokens": r.output_tokens,
+                "cache_hit": r.cache_hit,
+                "cache_match_type": r.cache_match_type,
+                "reference_cost_inr": micro_inr_to_inr_str(r.reference_cost_micro_inr),
+                "prompt_version": r.prompt_version,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/api/team/usage-ledger")
+async def team_own_usage_ledger(
+    limit: int = Query(default=50, ge=1, le=100),
+    auth: tuple[Team, ApiKey] = Depends(_authenticate_team_key),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, list[dict[str, object]]]:
+    team, _ = auth
+    rows = (
+        await session.scalars(
+            select(UsageLedger)
+            .where(UsageLedger.team_id == team.id)
+            .order_by(desc(UsageLedger.created_at))
+            .limit(limit)
+        )
+    ).all()
+    return {
+        "entries": [
+            {
+                "id": str(row.id),
+                "request_id": row.request_id,
+                "attempt_type": row.attempt_type,
+                "provider": row.provider,
+                "model": row.model,
+                "input_tokens": row.input_tokens,
+                "output_tokens": row.output_tokens,
+                "usage_status": row.usage_status,
+                "reference_cost_inr": micro_inr_to_inr_str(row.reference_cost_micro_inr),
+                "cost_basis": row.cost_basis,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+            for row in rows
+        ]
+    }
 
 
 @router.get("/api/admin/teams/{team_id}/governance")

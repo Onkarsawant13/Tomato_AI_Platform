@@ -1,208 +1,309 @@
 # Tomato AI Platform
 
-Independent, production-style OpenAI-compatible internal LLM gateway, control plane, async observability pipeline, prompt/evaluation platform, and LangGraph refund-resolution reference agent built for the **AccioJob AI Engineer Hackathon**.
+> **An enterprise-grade, OpenAI-compatible LLM gateway for multi-team AI infrastructure.**
 
-## Live Deployment
+[![CI](https://github.com/Onkarsawant13/Tomato_AI_Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Onkarsawant13/Tomato_AI_Platform/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector-336791?logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-7%20%2B%20Streams-DC382D?logo=redis&logoColor=white)
+![React](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61DAFB?logo=react&logoColor=black)
 
-- **Public Gateway & Evaluator URL:** https://13-233-126-24.sslip.io
-- **Admin Dashboard:** https://13-233-126-24.sslip.io/dashboard/
-- **GitHub Repository:** https://github.com/Onkarsawant13/Tomato_AI_Platform
-- **Host:** AWS EC2 `c7i-flex.large` (`ap-south-1` Mumbai, Ubuntu 24.04 LTS, 64 GB encrypted `gp3`, Caddy HTTPS TLS)
-- **Evaluator Contract:** `POST /v1/chat/completions`, `POST /api/eval/team`, `GET /api/eval/providers`
+---
 
-## Architecture
+## 1. Project Overview
 
-```text
-Clients / Dashboard / Automated Evaluator
-                  |
-        Nginx (single public ingress)
-     /            |               \
-Gateway API   Control Plane   Refund Agent (LangGraph)
- (:8000)        (:8001)          (:8002)
-   |  |  \          |               |
-   |  |   +---------+--- calls ONLY Gateway (/v1/chat/completions)
-   |  |             |
-   |  +-- Redis Streams --> Trace Worker --> PostgreSQL (traces)
-   |                        Eval Worker  --> Gateway --> Providers
-   |
-   +--> Gemini (gemini-3.5-flash-lite) & Groq (openai/gpt-oss-20b)
-   +--> Redis (RPM, budget reservations, circuit breakers, Streams)
-   +--> PostgreSQL + pgvector (teams, keys, ledger, prompts, evals, cache, orders)
-   +--> MCP Analytics Server (bonus, read-only, authenticated)
+Tomato AI Platform is a centralized, multi-tenant, OpenAI-compatible LLM gateway and control plane built for the **AccioJob AI Engineer Hackathon**. It consolidates LLM access across product teams behind intelligent routing, automated failover, distributed circuit breakers, atomic rate limiting and INR budget governance, PII/topic guardrails, local `pgvector` semantic caching, immutable prompt versioning, background evaluations, asynchronous Redis Streams tracing, and a LangGraph refund-resolution reference agent.
+
+## 2. Live Demo
+
+| Experience | URL | Auth |
+| --- | --- | --- |
+| **Landing Page** | https://13-233-126-24.sslip.io/ | Public |
+| **Explore Demo Portal** | https://13-233-126-24.sslip.io/demo/ | Public (rate-limited) |
+| **Developer Portal** | https://13-233-126-24.sslip.io/developer/ | Team API Key (self-service demo key available) |
+| **Admin Console** | https://13-233-126-24.sslip.io/dashboard/ | `ADMIN_API_KEY` |
+| **Gateway & Evaluator Base** | https://13-233-126-24.sslip.io | Bearer API key / Evaluator contract |
+| **GitHub Repository** | https://github.com/Onkarsawant13/Tomato_AI_Platform | Public |
+
+## 3. Problem Statement
+
+40 product teams calling LLM providers directly creates five operational failures:
+- **Unpredictable LLM bills** — no centralized quotas, reservations, or per-team spend attribution.
+- **Provider outages interrupt applications** — single-provider coupling with no circuit breakers or fallback.
+- **No centralized prompt version management** — prompt changes require code deployments and lack reproducible evaluation.
+- **Customer PII leaks into logs** — phone numbers, emails, Aadhaar, and PAN identifiers leave the trust boundary.
+- **Insufficient observability & governance** — no unified latency, error, token, fallback, or guardrail visibility.
+
+## 4. Our Solution
+
+One OpenAI-compatible gateway (`POST /v1/chat/completions`) that every application and agent talks to, paired with:
+- A control plane for multi-team governance, API key lifecycle, prompt registry, and evaluations.
+- Independent background workers for asynchronous trace persistence and prompt/model evaluations.
+- Three distinct web experiences (**Explore Demo**, **Developer Portal**, **Admin Console**) so judges, engineers, and platform operators each have the right level of access.
+
+## 5. System Architecture
+
+```mermaid
+flowchart LR
+    C["Clients / Judges / Evaluators"] --> T["Caddy TLS + Nginx Ingress"]
+    T -->|"/v1/*"| GW["Gateway (:8000)"]
+    T -->|"/api/*"| CP["Control Plane (:8001)"]
+    T -->|"/api/agent/*"| RA["Refund Agent (:8002, LangGraph)"]
+    T -->|"/"| FE["React SPA (Landing / Demo / Developer / Admin)"]
+
+    RA -->|"Exclusively via Gateway"| GW
+    EW["Eval Worker (ephemeral team keys)"] -->|"Exclusively via Gateway"| GW
+
+    GW -->|"Free-tier APIs"| P1["Gemini 3.5 Flash-Lite"]
+    GW -->|"Free-tier APIs"| P2["Groq openai/gpt-oss-20b"]
+
+    GW --> R["Redis 7 + Streams"]
+    CP --> R
+    R --> TW["Trace Worker (Consumer Group + DLQ)"]
+
+    GW --> PG["PostgreSQL 16 + pgvector"]
+    CP --> PG
+    TW --> PG
+    EW --> PG
+    RA --> PG
+    MCP["MCP Server (:8003, Read-Only, Internal)"] --> PG
 ```
 
-### Independent Services
+## 6. Core Features
 
-| Service | Responsibility |
-| --- | --- |
-| `gateway` (`services/gateway`) | OpenAI-compatible data plane (`POST /v1/chat/completions`), auth, RPM, Decimal budgets, PII/topic guardrails, JSON-schema validation/repair, pgvector semantic cache, routing, circuit breakers, non-blocking trace enqueue, `/metrics`. |
-| `control-plane` (`services/control_plane`) | Evaluator contract (`/api/eval/*`) and authenticated admin APIs (`/api/admin/*`) for routing policies, governance, ledger, violations, cache analytics, prompts, evaluations, traces, and metrics. |
-| `trace-worker` (`services/trace_worker`) | Redis Streams consumer-group worker persisting redacted traces idempotently to PostgreSQL with ACK-after-persist and dead-letter queue (`tomato:traces:dlq`). |
-| `eval-worker` (`services/eval_worker`) | Background evaluation runner comparing prompt versions across real models strictly through the Tomato gateway (`X-Tomato-Cache: bypass`) with fallback attribution-mismatch guards. |
-| `refund-agent` (`services/refund_agent`) | LangGraph reference agent with seeded mock orders. Holds **zero** direct Gemini/Groq credentials; calls LLMs exclusively via the Tomato gateway. |
-| `mcp-server` (`services/mcp_server`) | Optional bonus read-only authenticated MCP analytics server. |
-| `dashboard` (`frontend`) | React + TypeScript + Vite console with Overview, Governance, Cache, Prompts & Evals, Traces + Detail, API Playground, and Refund Agent tabs (zero hardcoded metrics). |
-| `nginx` (`infra/nginx`) | Single public ingress routing `/v1/`, `/api/agent/`, `/dashboard/`, and `/`. |
+- **OpenAI Compatibility:** Drop-in `/v1/chat/completions`, `stream: true` incremental SSE, tool calling, `model: "auto"`.
+- **Intelligent Routing & Resilience:** Per-team/per-route `cheapest`, `fastest`, `best_quality`; capability filtering; bounded retries with jitter & deadlines; Redis Lua `CLOSED`/`OPEN`/`HALF_OPEN` circuit breakers; pre-first-chunk streaming fallback.
+- **Rate Limits & Budgets:** Atomic Redis sliding-window RPM (`Retry-After`); integer **micro-INR** (`Decimal`) & token reservations before every billable attempt (primary, retry, fallback, schema repair); durable PostgreSQL reconciliation & cold-start hydration.
+- **Semantic Caching:** Local `sentence-transformers/all-MiniLM-L6-v2` (`local_files_only=True`, no paid embeddings API) + PostgreSQL `pgvector` `Vector(384)`; exact lookup before semantic; strict tenant, context-hash, polarity/negation, and numeric-token guards.
+- **Guardrails & JSON Schema:** Pre-provider/pre-trace redaction (`[PHONE]`, `[EMAIL]`, `[AADHAAR]`, `[PAN]`, plus Devanagari digit normalization helper); Unicode NFKC blocked topics; local-only JSON Schema validation with at most 1 accounted repair round (buffered for schema-constrained streaming).
+- **Prompt Registry & Evals:** Immutable versions, strict `{var}` validation, instant promote/rollback without restart; background `eval-worker` mints short-lived **team-scoped ephemeral API keys** (revoked in `finally:`) with cache bypass and fallback attribution-mismatch guards.
+- **Async Observability:** Bounded non-blocking `asyncio.Queue` → Redis Streams → consumer-group `trace-worker` → PostgreSQL `traces` + DLQ. Backlog tracks **unprocessed `lag + pending`** (not retained `XLEN`).
+- **LangGraph Refund Agent:** Zero direct provider credentials; seeded mock orders; deterministic code enforces ownership, eligibility, explicit confirmation, and transactional idempotency.
 
-## Free-Tier Provider Defaults & Reference Pricing
+## 7. Technology Stack
 
-Enabled providers:
-- **gemini**: `gemini-3.5-flash-lite` (`https://generativelanguage.googleapis.com/v1beta`)
-- **groq**: `openai/gpt-oss-20b` (`https://api.groq.com/openai/v1`)
-- OpenAI adapter remains optional and **disabled/unregistered**.
+- **Backend:** Python 3.11+, FastAPI, async HTTPX, SQLAlchemy 2 (async), Alembic, Pydantic Settings, JSON Schema (Draft 2020-12), LangGraph
+- **Data & Coordination:** PostgreSQL 16 + `pgvector`, Redis 7 + Redis Streams (Lua scripts)
+- **Embeddings:** Local Sentence Transformers (`all-MiniLM-L6-v2`, CPU PyTorch)
+- **Frontend:** React 19, TypeScript, Vite 7
+- **Edge & Deployment:** Caddy 2 (Let's Encrypt TLS), Nginx 1.27, Docker Compose on AWS EC2 (`ap-south-1` Mumbai)
+- **Testing & CI:** Pytest, pytest-asyncio, GitHub Actions (with Redis 7 service container)
 
-Published standard rates are maintained **only as reference costs** for routing, evaluations, and INR budget enforcement (never reported as actual free-tier bills):
+## 8. Three User Experiences
 
-| Model | Reference input / 1M tokens | Reference output / 1M tokens | Source checked 2026-12-25 |
-| --- | ---: | ---: | --- |
-| Gemini `gemini-3.5-flash-lite` | \$0.30 USD | \$2.50 USD | [Google model pricing](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite) |
-| Groq `openai/gpt-oss-20b` | \$0.17 USD | \$0.36 USD | [Groq model pricing](https://console.groq.com/docs/model/openai/gpt-oss-20b) |
+1. **Explore Demo (`/demo/`)** — Public, no login. Interactive walkthrough of routing, circuit breakers, client-side PII redaction preview, verified smoke evaluation snapshot, isolated read-only refund simulation (never mutates production orders), and a server-side rate-limited live gateway demo (`Hackathon-Public-Demo`).
+2. **Developer Portal (`/developer/`)** — Team API key auth (in-memory only). Shows own-team quotas, usage ledger, traces, streaming Playground, SDK docs, and a **rate-limited self-service demo key generator** (isolated team, `5` RPM, `₹2` ref budget, `10,000` tokens, `24h` expiry).
+3. **Admin Console (`/dashboard/`)** — `ADMIN_API_KEY` auth (in-memory only). All 7 tabs preserved: `Overview`, `Governance`, `Cache`, `Prompts`, `Traces`, `Playground`, `Agent` — including team creation, API key generate/revoke, eval launcher, dirty-input-safe auto-refresh, and live orders.
 
-Currency conversion uses configurable `USD_TO_INR_RATE` (default `84.0`) with integer **micro-INR** (`1 INR = 1,000,000 micro-INR`) and Python `Decimal` arithmetic — never floats. Missing/interrupted usage is stored as `NULL` tokens with `cost_basis="unknown"` and held conservatively against budget reservations so repeated interrupted streams cannot bypass budgets.
+## 9. Quick Start Guide for Judges
 
-## Exact Automated Evaluator Contract
+1. Open **Explore Demo:** https://13-233-126-24.sslip.io/demo/ (no credentials needed).
+2. Generate a restricted team key via the **Developer Portal** (`/developer/`) or evaluator API:
+   ```bash
+   curl -s -X POST https://13-233-126-24.sslip.io/api/eval/team \
+     -H "Content-Type: application/json" \
+     -d '{"rpm": 30, "budget_inr": 10, "blocked_topics": []}'
+   ```
+3. Send a completion with `model: "auto"`:
+   ```bash
+   curl -s -X POST https://13-233-126-24.sslip.io/v1/chat/completions \
+     -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+     -d '{"model":"auto","messages":[{"role":"user","content":"Reply READY."}]}'
+   ```
+4. Test incremental SSE streaming:
+   ```bash
+   curl -N -X POST https://13-233-126-24.sslip.io/v1/chat/completions \
+     -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+     -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Count 1 2 3."}]}'
+   ```
+5. Test bidirectional chaos fallback *(while `ENABLE_EVAL_HOOKS=true` during judging)*:
+   ```bash
+   curl -i -X POST https://13-233-126-24.sslip.io/v1/chat/completions \
+     -H "Authorization: Bearer $API_KEY" -H "X-Tomato-Chaos: fail-provider=gemini" \
+     -H "Content-Type: application/json" \
+     -d '{"model":"auto","messages":[{"role":"user","content":"Fallback test"}]}'
+   ```
 
-All evaluator endpoints share the same base URL as the gateway:
+## 10. API Documentation
 
-1. `POST /api/eval/team`
-   - Accepts empty/omitted body or optional `{"rpm": 60, "budget_inr": 100, "blocked_topics": []}` (zero values `0` are preserved!).
-   - Creates exactly one team and one hashed API key (`SHA-256` HMAC).
-   - Response: `{"api_key": "tm_live_..."}`.
-2. `GET /api/eval/providers`
-   - Response: `{"providers": ["gemini", "groq"]}`.
-3. `POST /v1/chat/completions`
-   - Auth: `Authorization: Bearer <team_api_key>`.
-   - Supports non-streaming, genuine incremental SSE (`stream: true`), tools & tool-call deltas, unknown models such as `"auto"`, `X-Tomato-Route: <route_name>`, `X-Tomato-Prompt: <slug>`, `X-Tomato-Prompt-Version: <n>`, `X-Tomato-Cache: bypass`, and OpenAI-compatible `response_format` JSON schema validation (+ at most 1 repair round).
-4. Chaos hook (only when `ENABLE_EVAL_HOOKS=true`, default `false`):
-   - `X-Tomato-Chaos: fail-provider=gemini` or `X-Tomato-Chaos: fail-provider=groq`
-   - Skips the named provider consistently, bypasses cache read & write, falls back to the healthy provider, and leaves global circuit-breaker state untouched.
+| Endpoint | Auth | Purpose |
+| --- | --- | --- |
+| `POST /v1/chat/completions` | Team Bearer Key | OpenAI-compatible chat, SSE, tools, `model="auto"`, `response_format` |
+| `POST /api/eval/team` | Public (evaluator contract) | Create team + single hashed API key; returns `{"api_key":"..."}` |
+| `GET /api/eval/providers` | Public (evaluator contract) | Returns `{"providers":["gemini","groq"]}` |
+| `GET /api/public/demo/status` | Public | Non-secret demo limits & status |
+| `POST /api/public/demo/key` | Public (Redis IP + global throttled) | Self-service isolated demo key (`24h` expiry) |
+| `POST /api/public/demo/chat` | Public (Redis IP + global + concurrency throttled) | Restricted live demo routed via server-side `Hackathon-Public-Demo` key |
+| `GET /api/team/me` | Team Bearer Key | Own team profile, quotas, cache hit rate, p50 latency |
+| `GET /api/team/traces` | Team Bearer Key | Own team traces only |
+| `GET /api/team/usage-ledger` | Team Bearer Key | Own team usage ledger only |
+| `GET/POST /api/admin/teams` | `ADMIN_API_KEY` | List / create teams with initial API key |
+| `GET/POST /api/admin/teams/{id}/api-keys` | `ADMIN_API_KEY` | List (prefix only) / generate keys |
+| `POST /api/admin/teams/{id}/api-keys/{kid}/revoke` | `ADMIN_API_KEY` | Immediately revoke API key |
+| `GET/PUT /api/admin/teams/{id}/routing-policies` | `ADMIN_API_KEY` | Per-team/per-route strategies & quality scores |
+| `GET/PUT /api/admin/teams/{id}/governance` | `ADMIN_API_KEY` | RPM, INR/token budgets, blocked topics |
+| `GET/POST /api/admin/teams/{id}/prompts` & `/promote` | `ADMIN_API_KEY` | Immutable prompts, instant promote/rollback |
+| `GET/POST /api/admin/teams/{id}/eval-datasets` & `/evaluations` | `ADMIN_API_KEY` | Datasets & background evaluations |
+| `GET /api/admin/metrics/overview` & `/traces` | `ADMIN_API_KEY` | Live KPIs, unprocessed backlog, trace inspector |
+| `POST /api/agent/chat` & `GET /api/agent/orders` | Reference app | LangGraph refund agent & seeded mock orders |
 
-### Example Commands
+### Python OpenAI SDK Example
+```python
+from openai import OpenAI
 
+client = OpenAI(base_url="https://13-233-126-24.sslip.io/v1", api_key="YOUR_TEAM_API_KEY")
+resp = client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "Hello from Tomato!"}],
+)
+print(resp.choices[0].message.content)
+```
+
+### JavaScript OpenAI SDK Example
+```javascript
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "https://13-233-126-24.sslip.io/v1",
+  apiKey: process.env.TOMATO_API_KEY,
+});
+const resp = await client.chat.completions.create({
+  model: "auto",
+  messages: [{ role: "user", content: "Hello from Tomato!" }],
+});
+console.log(resp.choices[0].message.content);
+```
+
+### Tool-Calling Example
 ```bash
-# 1. Create an evaluator team
-curl -s -X POST http://localhost/api/eval/team \
-  -H "Content-Type: application/json" \
-  -d '{"rpm": 60, "budget_inr": 100, "blocked_topics": []}'
-
-# 2. List enabled providers
-curl -s http://localhost/api/eval/providers
-
-# 3. OpenAI-compatible chat completion
-curl -s -X POST http://localhost/v1/chat/completions \
-  -H "Authorization: Bearer $API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"auto","messages":[{"role":"user","content":"Hello!"}]}'
-
-# 4. Chaos fallback test (when ENABLE_EVAL_HOOKS=true)
-curl -i -X POST http://localhost/v1/chat/completions \
-  -H "Authorization: Bearer $API_KEY" \
-  -H "X-Tomato-Chaos: fail-provider=gemini" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"auto","messages":[{"role":"user","content":"Fallback test"}]}'
+curl -s -X POST "https://13-233-126-24.sslip.io/v1/chat/completions" \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{
+    "model": "auto",
+    "messages": [{"role": "user", "content": "Call get_ping with value ok."}],
+    "tools": [{"type": "function", "function": {"name": "get_ping", "parameters": {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}}}],
+    "tool_choice": "required"
+  }'
 ```
 
-## Schema-Constrained Streaming Tradeoff
+## 11. Mandatory Requirement Verification Matrix (M1–M8)
 
-Ordinary streaming (`stream: true` without `response_format`) is **genuinely incremental SSE** — chunks flush immediately after first-chunk prefetch (for pre-first-event fallback). When `response_format` (`json_object` or `json_schema`) is supplied with `stream: true`, the gateway **buffers** the response, validates it against the local-only JSON Schema (performing at most one accounted repair round), and emits only the validated JSON payload before `[DONE]`. Remote `$ref` URLs are strictly forbidden and schema size/depth/node count are bounded.
+| ID | Requirement | Status | Evidence |
+| --- | --- | --- | --- |
+| M1 | OpenAI-compatible gateway, SSE streaming, tool calls | **PASS** | Live AWS HTTPS verified (`25` SSE chunks, tool calls, `model="auto"`) |
+| M2 | Routing, retries, fallback, Redis circuit breakers | **PASS** | Bidirectional `X-Tomato-Chaos` fallback verified live; circuits stay `CLOSED` |
+| M3 | Atomic RPM & token/INR budgets | **PASS** | Live `rpm=1 → 429 Retry-After: 60`; `budget_inr=0 → 429 insufficient_quota` |
+| M4 | `pgvector` semantic cache & tenant isolation | **PASS** | Live AWS paraphrase hit (`X-Tomato-Cache: semantic`); Team B miss |
+| M5 | PII redaction, blocked topics, JSON schema repair | **PASS** | Live PII `leaked=False`; blocked topic `400`; JSON schema `200`; 1-repair unit-tested |
+| M6 | Prompt registry & background eval worker | **PASS** | Ephemeral team-scoped keys; live smoke eval **4/4 completed, 0 failures** |
+| M7 | Async Redis Streams tracing & dashboard | **PASS** | Unprocessed backlog (`lag + pending`) = `0`; DLQ = `0`; 7-tab Admin Console |
+| M8 | LangGraph refund agent (gateway-only) | **PASS** | Live 4-tool flow verified (`get_order_details` → `check_refund_eligibility` → `issue_refund` → `get_refund_status`) |
 
-## Semantic Cache False-Hit Precautions
+## 12. Good-to-Have and Bonus Features
 
-Uses local Sentence Transformers `all-MiniLM-L6-v2` (`local_files_only=True`, no paid embedding API) and PostgreSQL `pgvector` `Vector(384)`. Cosine similarity alone does **not** guarantee identical intent; therefore the cache enforces:
-1. Strict `team_id` isolation and exact `context_hash` matching (system messages, prompt version, route, strategy, requested model, generation params, guardrail policy version).
-2. Exact-match lookup before embedding similarity inference (non-blocking via `asyncio.to_thread`).
-3. Conservative exclusions for tools, structured output, streaming, chaos requests, multi-turn history, short/ambiguous inputs, dynamic/personalized keywords, and identifier-heavy queries.
-4. Exact polarity/negation token signature and numeric token signature equality before returning a semantic hit.
+- **Read-only authenticated MCP analytics server** (`services/mcp_server`): `get_team_spend`, `get_top_spending_teams`, `get_provider_health`, `get_gateway_metrics`, `search_traces`. Verified against PostgreSQL (kept internal on Docker network).
+- **Hindi / Devanagari digit PII redaction** (`normalize_devanagari=True` in `guardrails.py`): unit-tested in `test_phase9_bonus.py`.
+- **A/B routing & shadow traffic safety helpers** (`ab_routing.py`, `shadow.py`): **unit-tested helper modules only** — not yet wired into live online gateway comparison pipelines.
 
-## Setup, Migrations & Local Startup
+## 13. Benchmark Results
+
+### Synthetic 50-Concurrent-Stream Load Test (`scripts/load_test_50_streams.py`)
+> **Disclosure:** Measured using an in-process **controlled synthetic streaming provider** (`20 ms` first chunk, `10 ms` inter-chunk) to avoid exhausting free-tier API quotas — **not** a live 50-stream AWS benchmark.
+
+- **Concurrency:** `50` simultaneous SSE streams | **Errors:** `0` (`0.0%`)
+- **Throughput:** `437.98 req/s`
+- **p50 / p95 end-to-end:** `36.27 ms` / `51.62 ms`
+- **p50 / p95 gateway overhead:** **`6.27 ms` / `21.62 ms`** (target: `< 50 ms`)
+
+### Live Smoke Evaluation (Single-Case Dataset)
+> Verified across `2` prompt versions × `2` real models (`4/4` cases completed, `0` failures, `100%` accuracy on `v2` vs `0%` on `v1`). This is a **single-case pipeline smoke check**, not general model accuracy.
+
+All costs are **reference INR costs** calculated from published standard rates (Gemini `$0.30/$2.50`, Groq `$0.17/$0.36` per 1M tokens, checked `2026-12-25`, `USD_TO_INR_RATE=84.0`) — **not** actual free-tier billed amounts.
+
+## 14. Testing and CI
+
+- **Latest local pytest suite:** **`79 passed, 4 skipped`** (2 live-provider smoke tests + 2 local Redis integration tests that execute automatically in GitHub Actions CI via `redis:7-alpine`).
+- **Frontend build:** `npm --prefix frontend run build` (`tsc -b && vite build`).
+- **CI:** Every push and PR to `main` runs Python tests (with Redis 7), portal/security tests, evaluator contract tests, and dashboard production build.
+
+## 15. AWS Deployment Architecture
+
+- **Host:** AWS EC2 `c7i-flex.large` (`ap-south-1` Mumbai, 2 vCPU, 4 GiB RAM, `x86_64`, Ubuntu 24.04 LTS, 64 GB encrypted `gp3` + 2 GB swap)
+- **Measured idle footprint:** `~864 MiB` across all 10 services (`gateway` with loaded MiniLM: `~391 MiB`)
+- **Edge:** Caddy 2 (`80/443`, automatic Let's Encrypt TLS, HSTS) → Nginx (`80` internal) → services
+- **Private services:** PostgreSQL (`5432`), Redis (`6379`), and ports `8000`–`8003` are **never** exposed publicly.
+- See [deploy/aws/DEPLOY_AWS.md](deploy/aws/DEPLOY_AWS.md) for cost estimates, AWS Budget alerts, backups, and teardown.
+
+## 16. Local Docker Setup
 
 ```powershell
-# 1. Configure environment (never commit .env!)
 Copy-Item .env.example .env
-# Set a unique POSTGRES_PASSWORD, ADMIN_API_KEY, and free-tier GEMINI_API_KEY / GROQ_API_KEY
-
-# 2. Validate Compose config and start stack
-docker compose config --quiet
+# Set unique POSTGRES_PASSWORD, ADMIN_API_KEY, and free-tier GEMINI_API_KEY / GROQ_API_KEY
 docker compose up --build -d
-docker compose ps
+python scripts/provision_demo_team.py --write-env .env   # idempotent Hackathon-Public-Demo setup
+docker compose up -d control-plane
 ```
 
-Database migrations are linear (`0001_initial` → `0008_phase7_refund_agent`):
-- `0001_initial` — teams, api_keys, providers, routing_policies
-- `0002_free_tier_providers` — Gemini/Groq reference pricing
-- `0003_route_policies` — per-route strategies & quality scores
-- `0004_phase3_budgets_guardrails` — usage_reservations, usage_ledger, policy_violations, Decimal budgets
-- `0005_phase4_semantic_cache` — pgvector `semantic_cache` & `cache_metric_events`
-- `0006_phase5_prompts_evals` — prompts, prompt_versions, eval_datasets, eval_cases, evaluations, evaluation_results
-- `0007_phase6_traces` — `traces` table for async Redis Streams pipeline
-- `0008_phase7_refund_agent` — `mock_orders` (seeded) & `mock_refunds`
+## 17. Environment Configuration
 
-## Environment Variables (No Secrets)
+See [`.env.example`](.env.example). Key variables (never commit real secrets): `POSTGRES_PASSWORD`, `REDIS_URL`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `ADMIN_API_KEY`, `API_KEY_PEPPER`, `HACKATHON_DEMO_API_KEY`, `TOMATO_AGENT_API_KEY`, `ENABLE_EVAL_HOOKS` (default `false`), `USD_TO_INR_RATE`, `CACHE_SIMILARITY_THRESHOLD`, `DEFAULT_MAX_OUTPUT_TOKENS`, `MAX_OUTPUT_TOKENS_CAP`.
 
-See [`.env.example`](.env.example) for the complete list: `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `REDIS_URL`, `GEMINI_API_KEY`, `GEMINI_BASE_URL`, `GEMINI_MODEL`, `GROQ_API_KEY`, `GROQ_BASE_URL`, `GROQ_MODEL`, `EMBEDDINGS_MODEL_PATH`, `CACHE_ENABLED`, `CACHE_SIMILARITY_THRESHOLD`, `CACHE_TTL_SECONDS`, `USD_TO_INR_RATE`, `BUDGET_PERIOD`, `DEFAULT_MAX_OUTPUT_TOKENS`, `MAX_OUTPUT_TOKENS_CAP`, `ENABLE_EVAL_HOOKS`, `ADMIN_API_KEY`, `API_KEY_PEPPER`, `EVAL_RUNNER_API_KEY`, `TOMATO_AGENT_API_KEY`, `PROVIDER_MAX_RETRIES`, `PROVIDER_TIMEOUT_SECONDS`, `REQUEST_DEADLINE_SECONDS`, `CIRCUIT_BREAKER_*`.
+## 18. Security and Multi-Tenancy
 
-## Actual Verification & Benchmark Results
+- API keys use `secrets.token_urlsafe(32)`, stored only as HMAC-SHA256 digests (`API_KEY_PEPPER`), compared with `hmac.compare_digest`, with optional `expires_at`.
+- Developer Portal derives authorized `team_id` strictly from the validated Bearer key — never trusts browser-supplied `team_id`.
+- Admin & Developer credentials stay in page memory only (zero `localStorage`).
+- Public demo endpoints enforce Redis per-IP and global quotas, concurrency caps, and 256-token output limits.
+- **Evaluator-hook risk:** `ENABLE_EVAL_HOOKS=true` is intentionally enabled during hackathon judging so automated evaluators can run `X-Tomato-Chaos`. **Disable it (`ENABLE_EVAL_HOOKS=false`) after judging concludes.**
 
-All numbers below were measured directly in this workspace — nothing is fabricated.
+## 19. Project Directory Structure
 
-### Automated Tests & Builds
+```text
+packages/tomato_shared/   Shared config, models, migrations (0001-0009), budgets, guardrails, cache, prompts, tracing
+services/gateway/         FastAPI OpenAI-compatible data plane (:8000)
+services/control_plane/   Admin, evaluator, team-scoped & public demo APIs (:8001)
+services/trace_worker/    Redis Streams consumer-group worker + DLQ
+services/eval_worker/     Background eval runner (ephemeral team-scoped keys)
+services/refund_agent/    LangGraph reference agent (:8002, zero provider keys)
+services/mcp_server/      Authenticated read-only analytics server (:8003)
+frontend/                 Single React SPA serving /, /demo/, /developer/, /dashboard/
+infra/nginx/              Nginx dynamic-DNS reverse proxy
+deploy/aws/ & oracle/     Production Compose overlays, Caddy TLS, setup & backup docs
+scripts/                  Demo team provisioning, 50-stream benchmark, live E2E checks
+tests/                    Unit, integration, security, contract & regression suites
+```
 
-| Check | Result |
-| --- | --- |
-| `.\.venv311\Scripts\python.exe -m pytest -q` (final after production fixes) | **75 passed, 4 skipped** (2 live-provider smoke tests + 2 local Redis integration tests) |
-| CI deadline reliability loop (10 runs) | **10/10 passed** |
-| `npm --prefix frontend run build` | Passed (`tsc -b && vite build`, 29 modules, ~1.29 s) |
-| `docker compose config --quiet` | Exit code 0 (valid Compose config) |
-| Alembic migration chain | Single linear head `0008_phase7_refund_agent` |
+## 20. Design Decisions and Trade-offs
 
-### 50-Concurrent-Stream Load Test (`scripts/load_test_50_streams.py`)
+- **Single React SPA** for `/`, `/demo/`, `/developer/`, and `/dashboard/` — zero extra containers on the 4 GiB VM.
+- **Schema-constrained streaming** buffers and validates before emitting (guaranteeing valid JSON) while ordinary streaming stays genuinely incremental.
+- **Ephemeral team-scoped eval keys** avoid cross-team prompt failures without relaxing tenant isolation.
+- **Conservative cache holds** on missing/interrupted usage prevent budget bypass without inventing token counts.
 
-> **Condition disclosure:** Measured using an in-process **synthetic controlled streaming provider** fixture (`20 ms` first chunk, `10 ms` inter-chunk) to respect free-tier API quotas. Synthetic providers are never used in the production runtime. For live Compose testing, use `infra/k6/stream_50.js`.
+## 21. Known Limitations
 
-| Metric | Measured Value |
-| --- | ---: |
-| Concurrency | 50 streams |
-| Errors / Error rate | 0 (0.0%) |
-| Throughput | 437.98 req/s |
-| p50 / p95 end-to-end latency | 36.27 ms / 51.62 ms |
-| p50 / p95 TTFT | 36.26 ms / 51.57 ms |
-| **p50 / p95 gateway overhead** | **6.27 ms / 21.62 ms** (target: < 50 ms ✅) |
+- A/B routing and shadow traffic are helper libraries, not live online gateway comparison pipelines.
+- Blocked-topic detection uses Unicode NFKC + word boundaries and can miss paraphrased obfuscations.
+- Actual billed cost remains `null` until real provider billing exports are connected.
+- `GET /api/agent/orders` serves seeded mock orders without auth for demo inspection (no real PII).
+- Free-tier provider quotas constrain live high-concurrency benchmarks and eval dataset sizes.
 
-### Live Provider Verification Status
+## 22. Future Improvements
 
-- **Gemini (`gemini-3.5-flash-lite`)**: Verified live during Phase 1 (completion, usage, streamed tool calls). Re-run anytime with `RUN_PROVIDER_SMOKE_TESTS=true` and `GEMINI_API_KEY`.
-- **Groq (`openai/gpt-oss-20b`)**: Adapter and compatibility unit tests pass; live smoke test awaits `GROQ_API_KEY` in the runtime environment.
+- Wire A/B routing & shadow traffic into live gateway telemetry and dashboard comparison charts.
+- Add HNSW index on `semantic_cache.embedding` and monthly partitioning for `traces` / `usage_ledger`.
+- Extract `LocalSentenceTransformer` into a dedicated batched embedding service for high miss QPS.
 
-## Security Design
+## 23. Demo Video and Submission Links
 
-- API keys are generated with `secrets.token_urlsafe(32)`, stored only as HMAC-SHA256 digests (`API_KEY_PEPPER`), compared with `hmac.compare_digest`, and returned once.
-- PostgreSQL, Redis, and local Nginx ports bind to `127.0.0.1` only in Docker Compose.
-- Dashboard holds `ADMIN_API_KEY` strictly in memory and refuses to send it over plain HTTP to non-loopback hosts.
-- Remote deployments must terminate TLS at a trusted HTTPS reverse proxy before exposing Nginx, keep `ENABLE_EVAL_HOOKS=false` unless explicitly running evaluations, and configure global safety quotas when evaluator hooks are enabled.
-- PII (`[PHONE]`, `[EMAIL]`, `[AADHAAR]`, `[PAN]`) is redacted before provider requests, traces, and logs. Raw secrets are never logged or committed.
-- Refund agent enforces ownership, eligibility, explicit confirmation, and transactional idempotency in deterministic application code — never relying on the LLM alone.
+- **Live Deployment:** https://13-233-126-24.sslip.io
+- **Demo Portal:** https://13-233-126-24.sslip.io/demo/
+- **Developer Portal:** https://13-233-126-24.sslip.io/developer/
+- **Admin Console:** https://13-233-126-24.sslip.io/dashboard/
+- **GitHub Repository:** https://github.com/Onkarsawant13/Tomato_AI_Platform
+- **Detailed Guides:** [VERIFICATION.md](VERIFICATION.md) · [DEMO.md](DEMO.md) · [deploy/aws/DEPLOY_AWS.md](deploy/aws/DEPLOY_AWS.md)
 
-## Scaling to 10x Traffic
+## 24. Author / Credits
 
-1. **Horizontal gateway scaling**: `gateway` is stateless; all hot-path coordination (RPM sliding window, budget reservations, circuit breakers, Streams queue) lives in Redis Lua scripts and PostgreSQL. Run multiple `gateway` replicas behind Nginx's dynamic DNS `upstream` (`resolve`) with zero code changes.
-2. **Database & pgvector**: Add an HNSW index (`CREATE INDEX ON semantic_cache USING hnsw (embedding vector_cosine_ops)`) once cache rows exceed ~100k, use PgBouncer transaction pooling, and partition `traces` / `usage_ledger` by `created_at` month.
-3. **Async worker pools**: Scale `trace-worker` horizontally inside the same Redis Streams consumer group (`tomato-trace-workers`) and tune batch size; run dedicated `eval-worker` replicas separated by priority queue.
-4. **Embedding offload**: For high cache-miss QPS, move `LocalSentenceTransformer` into a dedicated batched CPU/GPU embedding microservice behind an internal gRPC/HTTP endpoint so `gateway` pods stay tiny and fast.
-5. **Redis**: Enable Redis Cluster or managed Sentinel HA with AOF persistence for zero-downtime failover.
-
-## Documentation Index
-
-- [VERIFICATION.md](VERIFICATION.md) — Live end-to-end PASS/FAIL/BLOCKED matrix, observed metrics, and bugs fixed.
-- [DEMO.md](DEMO.md) — 5-minute hackathon judge demo walkthrough.
-- [deploy/aws/DEPLOY_AWS.md](deploy/aws/DEPLOY_AWS.md) — Primary cloud deployment target: AWS EC2 `c7i-flex.large` (`ap-south-1` Mumbai, Ubuntu 24.04 LTS, 64 GB encrypted `gp3`, Caddy HTTPS, cost estimate, budgets, backup/recovery).
-- [deploy/oracle/DEPLOY_ORACLE.md](deploy/oracle/DEPLOY_ORACLE.md) — Alternative Always Free ARM64 deployment guide (Caddyfile reused by AWS).
-
-## Known Limitations & Free-Tier Constraints
-
-- Deployed live on AWS EC2 (`ap-south-1` Mumbai) at https://13-233-126-24.sslip.io behind Caddy HTTPS TLS. Provision `TOMATO_AGENT_API_KEY` and `EVAL_RUNNER_API_KEY` in `.env` on the EC2 host to enable live refund-agent chat and background evaluations.
-- Blocked-topic detection uses Unicode NFKC normalization, casefolding, and word-boundary matching; it can miss paraphrased or heavily obfuscated phrasing.
-- Semantic cache requires local Hugging Face weights (`all-MiniLM-L6-v2`) to be pre-cached on disk; without weights, the gateway gracefully falls back to exact-match caching.
-- Free-tier provider quotas limit concurrent live LLM benchmarks and automated evaluation dataset sizes.
-- Actual billed cost fields remain `null` unless real provider billing exports are ingested.
-- A/B routing (`packages/tomato_shared/ab_routing.py`) and shadow traffic safety (`packages/tomato_shared/shadow.py`) are **unit-tested helper modules**, not yet wired into live gateway online comparison reports.
-- `GET /api/agent/orders` serves seeded mock storefront orders for demo convenience (no real customer PII).
+Built by **Onkar Sawant** for the **AccioJob AI Engineer Hackathon**.

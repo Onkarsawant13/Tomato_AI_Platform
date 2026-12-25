@@ -32,6 +32,14 @@ class Settings(BaseSettings):
     enable_eval_hooks: bool = False
     admin_api_key: str | None = None
     api_key_pepper: str = ""
+    hackathon_demo_api_key: str | None = None
+    gateway_internal_url: str = "http://gateway:8000"
+    demo_key_per_ip_hourly_limit: int = Field(default=2, ge=1, le=100)
+    demo_key_global_daily_limit: int = Field(default=50, ge=1, le=1000)
+    demo_chat_per_ip_rpm: int = Field(default=5, ge=1, le=60)
+    demo_chat_global_hourly_limit: int = Field(default=60, ge=1, le=1000)
+    demo_max_output_tokens: int = Field(default=256, ge=16, le=512)
+    demo_key_ttl_hours: int = Field(default=24, ge=1, le=168)
     provider_max_retries: int = Field(default=1, ge=0, le=10)
     provider_timeout_seconds: float = Field(default=35.0, gt=0)
     gemini_provider_timeout_seconds: float = Field(default=35.0, gt=0)

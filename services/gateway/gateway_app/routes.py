@@ -4,6 +4,7 @@ import random
 import time
 import uuid
 from collections.abc import AsyncIterator
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -109,6 +110,10 @@ async def authenticate_team(
     api_key = result.scalar_one_or_none()
     if api_key is None or not secure_hash_matches(digest, api_key.key_hash):
         raise _error(401, "A valid Bearer API key is required", "invalid_api_key")
+    if api_key.expires_at is not None:
+        exp = api_key.expires_at if api_key.expires_at.tzinfo else api_key.expires_at.replace(tzinfo=timezone.utc)
+        if exp <= datetime.now(timezone.utc):
+            raise _error(401, "API key has expired", "api_key_expired")
     request.state.api_key_id = api_key.id
     return api_key.team
 

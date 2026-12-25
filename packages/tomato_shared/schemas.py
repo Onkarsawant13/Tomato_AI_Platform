@@ -108,3 +108,11 @@ class EvaluationCreateRequest(BaseModel):
     dataset_id: str
     prompt_versions: list[EvalPromptTarget] = Field(min_length=1, max_length=6)
     models: list[str] = Field(min_length=1, max_length=4)
+
+
+class PublicDemoChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(min_length=1, max_length=500)
+    model: Literal["auto", "gemini-3.5-flash-lite", "openai/gpt-oss-20b"] = "auto"
+    route: str = Field(default="default", min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")

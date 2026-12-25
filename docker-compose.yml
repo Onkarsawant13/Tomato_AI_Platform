@@ -101,6 +101,9 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       ADMIN_API_KEY: ${ADMIN_API_KEY:-}
       API_KEY_PEPPER: ${API_KEY_PEPPER:-}
+      ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
+      HACKATHON_DEMO_API_KEY: ${HACKATHON_DEMO_API_KEY:-}
+      GATEWAY_INTERNAL_URL: http://gateway:8000
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
