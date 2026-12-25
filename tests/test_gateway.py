@@ -251,28 +251,42 @@ async def test_provider_timeout_falls_back_within_request_deadline(clients, monk
 async def test_overall_deadline_prevents_later_provider_attempt(clients, monkeypatch):
     control, gateway, sessions = clients
     api_key, _ = await _create_key(control, sessions)
+    from tomato_shared.providers.base import ProviderError
     from tomato_shared.settings import get_settings
 
     settings = get_settings()
     monkeypatch.setattr(settings, "provider_max_retries", 0)
-    monkeypatch.setattr(settings, "gemini_provider_timeout_seconds", 1)
-    monkeypatch.setattr(settings, "request_deadline_seconds", 0.05)
+    monkeypatch.setattr(settings, "gemini_provider_timeout_seconds", 10.0)
+    monkeypatch.setattr(settings, "groq_provider_timeout_seconds", 10.0)
+    monkeypatch.setattr(settings, "request_deadline_seconds", 5.0)
     monkeypatch.setattr(routes, "get_settings", lambda: settings)
 
-    class SlowProvider(FakeProvider):
+    # Deterministic virtual clock: eliminates OS scheduler jitter in deadline checks.
+    real_loop = asyncio.get_running_loop()
+    clock = {"now": 100.0}
+
+    class FakeClockLoop:
+        def time(self):
+            return clock["now"]
+
+        def __getattr__(self, name):
+            return getattr(real_loop, name)
+
+    monkeypatch.setattr(routes.asyncio, "get_running_loop", lambda: FakeClockLoop())
+
+    class ExhaustingProvider(FakeProvider):
         async def complete(self, request):
             self.calls += 1
-            await asyncio.sleep(0.1)
-            return self.completion
+            clock["now"] += 6.0  # Advances past the 5.0s overall deadline
+            raise ProviderError(self.name, "upstream timeout", 504)
 
-    class SlowFallback(FakeProvider):
+    class UntouchedFallback(FakeProvider):
         async def complete(self, request):
             self.calls += 1
-            await asyncio.sleep(0.02)
             return self.completion
 
-    slow = SlowProvider("gemini")
-    fallback = SlowFallback("groq")
+    slow = ExhaustingProvider("gemini")
+    fallback = UntouchedFallback("groq")
     gateway_app.state.providers = FakeRegistry([slow, fallback])
     response = await gateway.post(
         "/v1/chat/completions",
@@ -280,7 +294,59 @@ async def test_overall_deadline_prevents_later_provider_attempt(clients, monkeyp
         json={"model": "auto", "messages": [{"role": "user", "content": "hello"}]},
     )
     assert response.status_code == 504
-    assert slow.calls == fallback.calls == 1
+    assert slow.calls == 1
+    assert fallback.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_remaining_deadline_allows_fallback_attempt(clients, monkeypatch):
+    control, gateway, sessions = clients
+    api_key, _ = await _create_key(control, sessions)
+    from tomato_shared.providers.base import ProviderError
+    from tomato_shared.settings import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "provider_max_retries", 0)
+    monkeypatch.setattr(settings, "gemini_provider_timeout_seconds", 10.0)
+    monkeypatch.setattr(settings, "groq_provider_timeout_seconds", 10.0)
+    monkeypatch.setattr(settings, "request_deadline_seconds", 5.0)
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+
+    real_loop = asyncio.get_running_loop()
+    clock = {"now": 100.0}
+
+    class FakeClockLoop:
+        def time(self):
+            return clock["now"]
+
+        def __getattr__(self, name):
+            return getattr(real_loop, name)
+
+    monkeypatch.setattr(routes.asyncio, "get_running_loop", lambda: FakeClockLoop())
+
+    class FastFailingProvider(FakeProvider):
+        async def complete(self, request):
+            self.calls += 1
+            clock["now"] += 1.0  # Leaves 4.0s remaining before the 5.0s deadline
+            raise ProviderError(self.name, "upstream timeout", 504)
+
+    class HealthyFallback(FakeProvider):
+        async def complete(self, request):
+            self.calls += 1
+            clock["now"] += 0.5
+            return self.completion
+
+    primary = FastFailingProvider("gemini")
+    fallback = HealthyFallback("groq")
+    gateway_app.state.providers = FakeRegistry([primary, fallback])
+    response = await gateway.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": "auto", "messages": [{"role": "user", "content": "hello"}]},
+    )
+    assert response.status_code == 200
+    assert primary.calls == 1
+    assert fallback.calls == 1
 
 
 @pytest.mark.asyncio

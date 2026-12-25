@@ -166,6 +166,9 @@ async def _provider_completion(
     last_error: ProviderError | None = None
     loop = asyncio.get_running_loop()
     for provider_index, provider in enumerate(providers):
+        if deadline - loop.time() <= 0:
+            last_error = ProviderError("gateway", "Request deadline exceeded", 504)
+            break
         if provider_index:
             await resilience.record_fallback(providers[provider_index - 1].name)
         for attempt in range(getattr(settings, "provider_max_retries", 0) + 1):
@@ -229,6 +232,9 @@ async def _provider_stream_start(
     last_error: ProviderError | None = None
     loop = asyncio.get_running_loop()
     for provider_index, provider in enumerate(providers):
+        if deadline - loop.time() <= 0:
+            last_error = ProviderError("gateway", "Request deadline exceeded", 504)
+            break
         if provider_index:
             await resilience.record_fallback(providers[provider_index - 1].name)
         for attempt in range(getattr(settings, "provider_max_retries", 0) + 1):
