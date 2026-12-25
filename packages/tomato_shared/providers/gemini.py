@@ -74,6 +74,21 @@ def _gemini_request(request: dict[str, Any]) -> dict[str, Any]:
     if generation_config:
         output["generationConfig"] = generation_config
 
+    response_format = request.get("response_format")
+    if isinstance(response_format, dict) and response_format.get("type") in {"json_object", "json_schema"}:
+        gc = output.setdefault("generationConfig", {})
+        gc["responseMimeType"] = "application/json"
+        if response_format.get("type") == "json_schema":
+            schema_obj = (response_format.get("json_schema") or {}).get("schema")
+            if isinstance(schema_obj, dict):
+                system_parts.append({
+                    "text": (
+                        "Respond strictly with a valid JSON value conforming to this JSON Schema: "
+                        + json.dumps(schema_obj, separators=(",", ":"))
+                    )
+                })
+                output["systemInstruction"] = {"parts": system_parts}
+
     tools = []
     for tool in request.get("tools", []):
         function = tool.get("function", {})
@@ -157,7 +172,7 @@ class GeminiProvider:
     name = "gemini"
     _supported_request_fields = {
         "model", "messages", "stream", "temperature", "top_p", "max_tokens",
-        "max_completion_tokens", "stop", "tools", "tool_choice",
+        "max_completion_tokens", "stop", "tools", "tool_choice", "response_format",
     }
 
     def __init__(self, api_key: str | None, base_url: str, model: str, client: httpx.AsyncClient):
@@ -171,9 +186,14 @@ class GeminiProvider:
             raise ProviderError(self.name, "Gemini provider is not configured", 503)
 
     def supports_request(self, request: dict[str, Any]) -> bool:
+        response_format = request.get("response_format")
+        fmt_ok = not response_format or (
+            isinstance(response_format, dict)
+            and response_format.get("type") in {"text", "json_object", "json_schema"}
+        )
         return (
             request.get("n", 1) == 1
-            and not request.get("response_format")
+            and fmt_ok
             and all(key in self._supported_request_fields for key, value in request.items() if value is not None)
         )
 

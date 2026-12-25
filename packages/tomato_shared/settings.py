@@ -1,3 +1,4 @@
+from decimal import Decimal
 from functools import lru_cache
 
 from pydantic import Field
@@ -20,6 +21,10 @@ class Settings(BaseSettings):
     groq_input_reference_price_per_million_usd: float = 0.17
     groq_output_reference_price_per_million_usd: float = 0.36
     reference_price_as_of: str = "2026-12-25"
+    usd_to_inr_rate: Decimal = Decimal("84.0")
+    budget_period: str = "monthly"
+    default_max_output_tokens: int = Field(default=1024, gt=0, le=32768)
+    max_output_tokens_cap: int = Field(default=4096, gt=0, le=32768)
     embeddings_model_path: str = "sentence-transformers/all-MiniLM-L6-v2"
     enable_eval_hooks: bool = False
     admin_api_key: str | None = None

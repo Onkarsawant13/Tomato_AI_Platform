@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Uuid, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, JSON, Numeric, String, Uuid, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -16,7 +16,9 @@ class Team(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
     rpm_limit: Mapped[int | None] = mapped_column(Integer)
-    budget_inr: Mapped[float | None] = mapped_column(Float)
+    budget_inr: Mapped[float | None] = mapped_column(Numeric(18, 6).with_variant(Float, "sqlite"))
+    token_budget: Mapped[int | None] = mapped_column(BigInteger)
+    guardrail_policy_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     blocked_topics: Mapped[list[str]] = mapped_column(
         JSON().with_variant(JSONB, "postgresql"), default=list, nullable=False
     )
@@ -74,3 +76,76 @@ class RoutingPolicy(Base):
     )
 
     team: Mapped[Team] = relationship(back_populates="routing_policies")
+
+
+class UsageReservation(Base):
+    __tablename__ = "usage_reservations"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    budget_period: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    attempt_type: Mapped[str] = mapped_column(String(32), default="primary", nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    reserved_input_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    reserved_output_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    reserved_micro_inr: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    actual_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    actual_output_tokens: Mapped[int | None] = mapped_column(Integer)
+    actual_micro_inr: Mapped[int | None] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(24), default="reserved", nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class UsageLedger(Base):
+    __tablename__ = "usage_ledger"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    api_key_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("api_keys.id", ondelete="SET NULL")
+    )
+    budget_period: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    attempt_type: Mapped[str] = mapped_column(String(32), default="primary", nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    total_tokens: Mapped[int | None] = mapped_column(Integer)
+    usage_details: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), default=dict, nullable=False
+    )
+    usage_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    reference_cost_micro_inr: Mapped[int | None] = mapped_column(BigInteger)
+    actual_billed_cost_micro_inr: Mapped[int | None] = mapped_column(BigInteger)
+    cost_basis: Mapped[str] = mapped_column(String(24), default="unknown", nullable=False)
+    price_source: Mapped[str | None] = mapped_column(String(512))
+    price_as_of: Mapped[str | None] = mapped_column(String(10))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PolicyViolation(Base):
+    __tablename__ = "policy_violations"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    violation_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    rule: Mapped[str | None] = mapped_column(String(120))
+    details: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), default=dict, nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

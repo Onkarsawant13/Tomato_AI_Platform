@@ -1,14 +1,15 @@
-import uuid
 import hmac
+import uuid
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from redis.exceptions import RedisError
-from sqlalchemy import select
+from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from tomato_shared.budgets import current_budget_period, inr_to_micro_inr, micro_inr_to_inr_str
 from tomato_shared.db import get_session
-from tomato_shared.models import ApiKey, RoutingPolicy, Team
-from tomato_shared.schemas import EvalTeamRequest, RoutingPolicyRequest
+from tomato_shared.models import ApiKey, PolicyViolation, RoutingPolicy, Team, UsageLedger
+from tomato_shared.schemas import EvalTeamRequest, GovernanceUpdateRequest, RoutingPolicyRequest
 from tomato_shared.security import create_api_key
 from tomato_shared.settings import get_settings
 
@@ -134,3 +135,173 @@ async def create_eval_team(
 @router.get("/api/eval/providers")
 async def eval_providers() -> dict[str, list[str]]:
     return {"providers": ["gemini", "groq"]}
+
+
+@router.get("/api/admin/teams/{team_id}/governance")
+async def get_team_governance(
+    team_id: uuid.UUID,
+    request: Request,
+    period: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    team = await session.get(Team, team_id)
+    if team is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    settings = get_settings()
+    active_period = period or current_budget_period(mode=getattr(settings, "budget_period", "monthly"))
+    limiter = getattr(request.app.state, "budget_limiter", None)
+    snap = {
+        "spent_micro_inr": 0,
+        "reserved_micro_inr": 0,
+        "conservative_hold_micro_inr": 0,
+        "spent_tokens": 0,
+        "reserved_tokens": 0,
+        "conservative_hold_tokens": 0,
+    }
+    if limiter is not None:
+        try:
+            await limiter.ensure_hydrated(session, team.id, active_period)
+            snap = await limiter.snapshot(team.id, active_period)
+        except RedisError as exc:
+            raise HTTPException(status_code=503, detail="Budget state unavailable") from exc
+
+    budget_micro = inr_to_micro_inr(team.budget_inr)
+    used_micro = (
+        snap["spent_micro_inr"]
+        + snap["reserved_micro_inr"]
+        + snap["conservative_hold_micro_inr"]
+    )
+    remaining_micro = max(0, budget_micro - used_micro) if budget_micro is not None else None
+    used_tokens = (
+        snap["spent_tokens"]
+        + snap["reserved_tokens"]
+        + snap["conservative_hold_tokens"]
+    )
+    remaining_tokens = (
+        max(0, team.token_budget - used_tokens) if team.token_budget is not None else None
+    )
+    return {
+        "team_id": str(team.id),
+        "team_name": team.name,
+        "budget_period": active_period,
+        "rpm_limit": team.rpm_limit,
+        "budget_inr": micro_inr_to_inr_str(budget_micro),
+        "token_budget": team.token_budget,
+        "guardrail_policy_version": team.guardrail_policy_version,
+        "blocked_topics": team.blocked_topics,
+        "usage": {
+            "spent_reference_inr": micro_inr_to_inr_str(snap["spent_micro_inr"]),
+            "reserved_reference_inr": micro_inr_to_inr_str(snap["reserved_micro_inr"]),
+            "conservative_hold_inr": micro_inr_to_inr_str(snap["conservative_hold_micro_inr"]),
+            "remaining_inr": micro_inr_to_inr_str(remaining_micro),
+            "spent_tokens": snap["spent_tokens"],
+            "reserved_tokens": snap["reserved_tokens"],
+            "conservative_hold_tokens": snap["conservative_hold_tokens"],
+            "remaining_tokens": remaining_tokens,
+            "cost_basis": "reference",
+        },
+    }
+
+
+@router.put("/api/admin/teams/{team_id}/governance")
+async def update_team_governance(
+    team_id: uuid.UUID,
+    body: GovernanceUpdateRequest,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    team = await session.get(Team, team_id)
+    if team is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    fields_set = body.model_fields_set
+    if "rpm_limit" in fields_set:
+        team.rpm_limit = body.rpm_limit
+    if "budget_inr" in fields_set:
+        team.budget_inr = body.budget_inr
+    if "token_budget" in fields_set:
+        team.token_budget = body.token_budget
+    if "blocked_topics" in fields_set and body.blocked_topics is not None:
+        if body.blocked_topics != team.blocked_topics:
+            team.blocked_topics = body.blocked_topics
+            team.guardrail_policy_version = (team.guardrail_policy_version or 1) + 1
+    await session.commit()
+    return {
+        "team_id": str(team.id),
+        "rpm_limit": team.rpm_limit,
+        "budget_inr": micro_inr_to_inr_str(inr_to_micro_inr(team.budget_inr)),
+        "token_budget": team.token_budget,
+        "guardrail_policy_version": team.guardrail_policy_version,
+        "blocked_topics": team.blocked_topics,
+    }
+
+
+@router.get("/api/admin/teams/{team_id}/usage-ledger")
+async def get_usage_ledger(
+    team_id: uuid.UUID,
+    period: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, list[dict[str, object]]]:
+    _require_admin(authorization)
+    if await session.get(Team, team_id) is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    stmt = select(UsageLedger).where(UsageLedger.team_id == team_id)
+    if period:
+        stmt = stmt.where(UsageLedger.budget_period == period)
+    rows = await session.scalars(stmt.order_by(desc(UsageLedger.created_at)).limit(limit))
+    return {
+        "entries": [
+            {
+                "id": str(row.id),
+                "request_id": row.request_id,
+                "budget_period": row.budget_period,
+                "attempt_type": row.attempt_type,
+                "provider": row.provider,
+                "model": row.model,
+                "input_tokens": row.input_tokens,
+                "output_tokens": row.output_tokens,
+                "total_tokens": row.total_tokens,
+                "usage_details": row.usage_details,
+                "usage_status": row.usage_status,
+                "reference_cost_inr": micro_inr_to_inr_str(row.reference_cost_micro_inr),
+                "actual_billed_cost_inr": micro_inr_to_inr_str(row.actual_billed_cost_micro_inr),
+                "cost_basis": row.cost_basis,
+                "price_source": row.price_source,
+                "price_as_of": row.price_as_of,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+            for row in rows
+        ]
+    }
+
+
+@router.get("/api/admin/policy-violations")
+async def list_policy_violations(
+    team_id: uuid.UUID | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, list[dict[str, object]]]:
+    _require_admin(authorization)
+    stmt = select(PolicyViolation)
+    if team_id is not None:
+        stmt = stmt.where(PolicyViolation.team_id == team_id)
+    rows = await session.scalars(stmt.order_by(desc(PolicyViolation.created_at)).limit(limit))
+    return {
+        "violations": [
+            {
+                "id": str(row.id),
+                "request_id": row.request_id,
+                "team_id": str(row.team_id),
+                "violation_type": row.violation_type,
+                "rule": row.rule,
+                "details": row.details,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+            for row in rows
+        ]
+    }

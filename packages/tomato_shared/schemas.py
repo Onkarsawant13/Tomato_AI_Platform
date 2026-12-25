@@ -1,3 +1,4 @@
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -6,9 +7,19 @@ from pydantic import BaseModel, ConfigDict, Field
 class EvalTeamRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    rpm: int | None = Field(default=None, gt=0, le=100_000)
-    budget_inr: float | None = Field(default=None, gt=0, le=1_000_000_000)
+    rpm: int | None = Field(default=None, ge=0, le=100_000)
+    budget_inr: Decimal | None = Field(default=None, ge=0, le=1_000_000_000)
+    token_budget: int | None = Field(default=None, ge=0, le=10_000_000_000)
     blocked_topics: list[str] = Field(default_factory=list, max_length=100)
+
+
+class GovernanceUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rpm_limit: int | None = Field(default=None, ge=0, le=100_000)
+    budget_inr: Decimal | None = Field(default=None, ge=0, le=1_000_000_000)
+    token_budget: int | None = Field(default=None, ge=0, le=10_000_000_000)
+    blocked_topics: list[str] | None = Field(default=None, max_length=100)
 
 
 class RoutingPolicyRequest(BaseModel):

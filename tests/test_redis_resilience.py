@@ -61,3 +61,61 @@ async def test_redis_breaker_is_shared_and_allows_one_half_open_probe():
             await client.delete(breaker_a._key(provider))
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_redis_rpm_and_concurrent_budget_reservations_are_atomic():
+    from tomato_shared.budgets import RedisBudgetLimiter
+
+    redis_url = os.environ.get("TEST_REDIS_URL", "redis://localhost:6379/15")
+    client = Redis.from_url(
+        redis_url,
+        decode_responses=True,
+        socket_connect_timeout=0.25,
+        socket_timeout=0.25,
+    )
+    try:
+        try:
+            await client.ping()
+        except RedisError as exc:
+            pytest.skip(f"local Redis integration unavailable: {exc.__class__.__name__}")
+
+        ns = f"tomato:test-gov:{uuid.uuid4().hex}"
+        limiter_a = RedisBudgetLimiter(client, namespace=ns)
+        limiter_b = RedisBudgetLimiter(client, namespace=ns)
+        key_id = uuid.uuid4()
+        team_id = uuid.uuid4()
+        period = "2026-12"
+        try:
+            # 1. RPM limit of 2 across two limiter instances allows exactly 2 of 5 concurrent requests.
+            rpm_results = await asyncio.gather(
+                limiter_a.check_rpm(key_id, 2),
+                limiter_b.check_rpm(key_id, 2),
+                limiter_a.check_rpm(key_id, 2),
+                limiter_b.check_rpm(key_id, 2),
+                limiter_a.check_rpm(key_id, 2),
+            )
+            assert sum(1 for r in rpm_results if r.allowed) == 2
+            assert all(r.retry_after_seconds >= 1 for r in rpm_results if not r.allowed)
+
+            # 2. Budget of 5000 micro-INR across 5 concurrent 3000 micro-INR reservations allows exactly 1.
+            budget_results = await asyncio.gather(*[
+                (limiter_a if i % 2 == 0 else limiter_b).reserve(
+                    team_id=team_id,
+                    period=period,
+                    reserve_micro_inr=3000,
+                    reserve_tokens=100,
+                    budget_micro_inr=5000,
+                    token_budget=500,
+                )
+                for i in range(5)
+            ])
+            assert sum(1 for ok, _ in budget_results if ok) == 1
+            snap = await limiter_a.snapshot(team_id, period)
+            assert snap["reserved_micro_inr"] == 3000
+            assert snap["reserved_tokens"] == 100
+        finally:
+            await client.delete(limiter_a._rpm_key(str(key_id)))
+            await client.delete(limiter_a._budget_key(str(team_id), period))
+    finally:
+        await client.aclose()

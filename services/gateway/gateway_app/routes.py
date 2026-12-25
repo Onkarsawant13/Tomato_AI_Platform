@@ -4,6 +4,7 @@ import random
 import time
 import uuid
 from collections.abc import AsyncIterator
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Request
@@ -14,8 +15,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from gateway_app.provider_registry import ProviderRegistry
+from tomato_shared.budgets import (
+    BudgetReservationHandle,
+    compute_reference_cost_micro_inr,
+    current_budget_period,
+    estimate_input_tokens,
+    extract_reported_usage,
+    inr_to_micro_inr,
+    persist_reservation,
+    reconcile_reservation_and_ledger,
+)
 from tomato_shared.db import get_session
-from tomato_shared.models import ApiKey, RoutingPolicy, Team
+from tomato_shared.guardrails import find_blocked_topic, redact_chat_payload, redact_text
+from tomato_shared.json_validation import (
+    SchemaError,
+    extract_response_format_schema,
+    validate_json_output,
+)
+from tomato_shared.models import ApiKey, PolicyViolation, RoutingPolicy, Team
 from tomato_shared.providers.base import ChatProvider, ProviderError
 from tomato_shared.schemas import ChatCompletionRequest
 from tomato_shared.security import hash_api_key, secure_hash_matches
@@ -25,24 +42,41 @@ router = APIRouter()
 
 
 class APIError(Exception):
-    def __init__(self, status_code: int, message: str, code: str):
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        code: str,
+        error_type: str = "gateway_error",
+        headers: dict[str, str] | None = None,
+    ):
         self.status_code = status_code
         self.message = message
         self.code = code
+        self.error_type = error_type
+        self.headers = headers or {}
 
 
-def _error(status: int, message: str, code: str) -> APIError:
-    return APIError(status, message, code)
+def _error(
+    status: int,
+    message: str,
+    code: str,
+    error_type: str = "gateway_error",
+    headers: dict[str, str] | None = None,
+) -> APIError:
+    return APIError(status, message, code, error_type=error_type, headers=headers)
 
 
 async def api_error_handler(_: Request, exc: APIError) -> JSONResponse:
     return JSONResponse(
         status_code=exc.status_code,
-        content={"error": {"message": exc.message, "type": "gateway_error", "code": exc.code}},
+        content={"error": {"message": exc.message, "type": exc.error_type, "code": exc.code}},
+        headers=exc.headers or None,
     )
 
 
 async def authenticate_team(
+    request: Request,
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
 ) -> Team:
@@ -61,6 +95,7 @@ async def authenticate_team(
     api_key = result.scalar_one_or_none()
     if api_key is None or not secure_hash_matches(digest, api_key.key_hash):
         raise _error(401, "A valid Bearer API key is required", "invalid_api_key")
+    request.state.api_key_id = api_key.id
     return api_key.team
 
 
@@ -83,16 +118,16 @@ def _provider_order(
     exact = [candidate for candidate in candidates if candidate.model == requested_model]
     if policy == "cheapest":
         order_by_cost = getattr(registry, "order_by_configured_cost", None)
-        if callable(order_by_cost):
-            ranked = order_by_cost(candidates, payload)
-        else:
-            ranked = list(candidates)
+        ranked = order_by_cost(candidates, payload) if callable(order_by_cost) else list(candidates)
     elif policy == "fastest":
         order_by_latency = getattr(registry, "order_by_observed_latency", None)
         ranked = (
             order_by_latency(candidates, observed_latency)
             if callable(order_by_latency)
-            else sorted(candidates, key=lambda provider: ({"gemini": 0, "groq": 1}.get(provider.name, 2), provider.name))
+            else sorted(
+                candidates,
+                key=lambda provider: ({"gemini": 0, "groq": 1}.get(provider.name, 2), provider.name),
+            )
         )
     elif policy == "best_quality":
         scores = quality_scores or {}
@@ -115,7 +150,7 @@ def _provider_error_response(error: ProviderError) -> APIError:
     status = error.status_code
     if status < 400 or status > 599:
         status = 502
-    return _error(status, str(error), "provider_error")
+    return _error(status, redact_text(str(error)), "provider_error", error_type="provider_error")
 
 
 def _transient(error: ProviderError) -> bool:
@@ -128,6 +163,52 @@ def _provider_timeout(settings: Any, provider: ChatProvider) -> float:
         f"{provider.name}_provider_timeout_seconds",
         getattr(settings, "provider_timeout_seconds", 35.0),
     )
+
+
+def _provider_prices(registry: ProviderRegistry, provider_name: str) -> tuple[float | None, float | None, str | None]:
+    prices = getattr(registry, "prices", {})
+    sources = getattr(registry, "reference_price_sources", {})
+    in_p, out_p = prices.get(provider_name, (None, None))
+    return in_p, out_p, sources.get(provider_name)
+
+
+def _bound_output_tokens(payload: dict[str, Any], settings: Any) -> int:
+    default_max = int(getattr(settings, "default_max_output_tokens", 1024))
+    cap = int(getattr(settings, "max_output_tokens_cap", 4096))
+    raw = payload.get("max_completion_tokens", payload.get("max_tokens"))
+    if raw is None:
+        bounded = min(default_max, cap)
+        payload["max_completion_tokens"] = bounded
+        return bounded
+    bounded = max(1, min(int(raw), cap))
+    if "max_completion_tokens" in payload:
+        payload["max_completion_tokens"] = bounded
+    else:
+        payload["max_tokens"] = bounded
+    return bounded
+
+
+async def _record_violation(
+    session: AsyncSession,
+    *,
+    request_id: str,
+    team_id: uuid.UUID,
+    violation_type: str,
+    rule: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    if not hasattr(session, "add") or not hasattr(session, "commit"):
+        return
+    session.add(
+        PolicyViolation(
+            request_id=request_id,
+            team_id=team_id,
+            violation_type=violation_type,
+            rule=rule,
+            details=details or {},
+        )
+    )
+    await session.commit()
 
 
 async def _wait_before_retry(
@@ -155,16 +236,167 @@ async def _wait_before_retry(
     return True
 
 
+async def _reserve_attempt(
+    *,
+    session: AsyncSession,
+    limiter: Any,
+    registry: ProviderRegistry,
+    settings: Any,
+    team: Team,
+    request_id: str,
+    period: str,
+    provider: ChatProvider,
+    payload: dict[str, Any],
+    attempt_type: str,
+    attempt_seq: int,
+) -> BudgetReservationHandle | None:
+    if limiter is None:
+        return None
+    in_est = estimate_input_tokens(payload)
+    out_est = int(
+        payload.get("max_completion_tokens", payload.get("max_tokens", getattr(settings, "default_max_output_tokens", 1024)))
+    )
+    in_price, out_price, _ = _provider_prices(registry, provider.name)
+    fx = getattr(settings, "usd_to_inr_rate", Decimal("84.0"))
+    est_micro_inr = compute_reference_cost_micro_inr(
+        in_est, out_est, in_price, out_price, fx, round_up=True
+    ) or 0
+    budget_micro_inr = inr_to_micro_inr(team.budget_inr)
+    token_budget = team.token_budget
+
+    allowed, reason = await limiter.reserve(
+        team_id=team.id,
+        period=period,
+        reserve_micro_inr=est_micro_inr,
+        reserve_tokens=in_est + out_est,
+        budget_micro_inr=budget_micro_inr,
+        token_budget=token_budget,
+    )
+    if not allowed:
+        await _record_violation(
+            session,
+            request_id=request_id,
+            team_id=team.id,
+            violation_type="budget_exceeded",
+            rule=reason,
+            details={"period": period, "attempt_type": attempt_type, "provider": provider.name},
+        )
+        raise _error(
+            429,
+            f"Team budget exceeded ({reason.replace('_', ' ')})",
+            "insufficient_quota",
+            error_type="insufficient_quota",
+        )
+
+    handle = BudgetReservationHandle(
+        idempotency_key=f"{request_id}:{attempt_type}:{attempt_seq}:{provider.name}",
+        request_id=request_id,
+        team_id=team.id,
+        budget_period=period,
+        reserved_input_tokens=in_est,
+        reserved_output_tokens=out_est,
+        reserved_micro_inr=est_micro_inr,
+        provider=provider.name,
+        model=provider.model,
+        attempt_type=attempt_type,
+    )
+    if hasattr(session, "add") and hasattr(session, "commit"):
+        await persist_reservation(session, handle)
+    return handle
+
+
+async def _finalize_attempt(
+    *,
+    session: AsyncSession,
+    limiter: Any,
+    registry: ProviderRegistry,
+    settings: Any,
+    handle: BudgetReservationHandle | None,
+    api_key_id: uuid.UUID | None,
+    usage_status: str,
+    response_obj: dict[str, Any] | None = None,
+) -> None:
+    if handle is None or limiter is None:
+        return
+    in_price, out_price, price_source = _provider_prices(registry, handle.provider)
+    price_as_of = getattr(settings, "reference_price_as_of", "2026-12-25")
+    fx = getattr(settings, "usd_to_inr_rate", Decimal("84.0"))
+
+    in_tok: int | None = None
+    out_tok: int | None = None
+    total_tok: int | None = None
+    usage_details: dict[str, Any] = {}
+    ref_micro_inr: int | None = None
+    cost_basis = "none" if usage_status == "failed_no_charge" else "unknown"
+
+    if usage_status == "reported":
+        in_tok, out_tok, total_tok, usage_details = extract_reported_usage(response_obj)
+        if in_tok is None or out_tok is None:
+            usage_status = "missing"
+            cost_basis = "unknown"
+        else:
+            ref_micro_inr = compute_reference_cost_micro_inr(
+                in_tok, out_tok, in_price, out_price, fx, round_up=False
+            )
+            cost_basis = "reference" if ref_micro_inr is not None else "unknown"
+
+    if hasattr(session, "add") and hasattr(session, "commit"):
+        await reconcile_reservation_and_ledger(
+            session,
+            limiter,
+            handle,
+            api_key_id=api_key_id,
+            usage_status=usage_status,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            total_tokens=total_tok,
+            usage_details=usage_details,
+            reference_cost_micro_inr=ref_micro_inr,
+            cost_basis=cost_basis,
+            price_source=price_source,
+            price_as_of=price_as_of if price_source else None,
+        )
+    else:
+        reserved_tokens = handle.reserved_input_tokens + handle.reserved_output_tokens
+        mode = (
+            "reconcile"
+            if usage_status == "reported"
+            else ("release" if usage_status == "failed_no_charge" else "hold")
+        )
+        await limiter.finalize(
+            team_id=handle.team_id,
+            period=handle.budget_period,
+            mode=mode,
+            reserved_micro_inr=handle.reserved_micro_inr,
+            reserved_tokens=reserved_tokens,
+            actual_micro_inr=ref_micro_inr or 0,
+            actual_tokens=total_tok or 0,
+        )
+
+
+def _is_non_billable_error(error: ProviderError) -> bool:
+    return error.status_code in {400, 401, 403, 404, 422, 429}
+
+
 async def _provider_completion(
     request: Request,
+    session: AsyncSession,
+    team: Team,
+    api_key_id: uuid.UUID | None,
+    request_id: str,
+    period: str,
     providers: list[ChatProvider],
     payload: dict[str, Any],
     settings: Any,
     deadline: float,
-) -> dict[str, Any]:
+    attempt_type_override: str | None = None,
+) -> tuple[dict[str, Any], ChatProvider]:
     resilience = request.app.state.resilience
+    limiter = getattr(request.app.state, "budget_limiter", None)
+    registry = request.app.state.providers
     last_error: ProviderError | None = None
     loop = asyncio.get_running_loop()
+    attempt_seq = 0
     for provider_index, provider in enumerate(providers):
         if deadline - loop.time() <= 0:
             last_error = ProviderError("gateway", "Request deadline exceeded", 504)
@@ -184,6 +416,31 @@ async def _provider_completion(
             if remaining <= 0:
                 last_error = ProviderError("gateway", "Request deadline exceeded", 504)
                 break
+
+            attempt_seq += 1
+            if attempt_type_override:
+                attempt_type = attempt_type_override
+            elif provider_index > 0:
+                attempt_type = "fallback"
+            elif attempt > 0:
+                attempt_type = "retry"
+            else:
+                attempt_type = "primary"
+
+            handle = await _reserve_attempt(
+                session=session,
+                limiter=limiter,
+                registry=registry,
+                settings=settings,
+                team=team,
+                request_id=request_id,
+                period=period,
+                provider=provider,
+                payload=payload,
+                attempt_type=attempt_type,
+                attempt_seq=attempt_seq,
+            )
+
             started = loop.time()
             try:
                 async with asyncio.timeout(
@@ -192,16 +449,56 @@ async def _provider_completion(
                     completion = await provider.complete(payload)
             except TimeoutError:
                 error = ProviderError(provider.name, f"{provider.name} request timed out", 504)
+                await _finalize_attempt(
+                    session=session,
+                    limiter=limiter,
+                    registry=registry,
+                    settings=settings,
+                    handle=handle,
+                    api_key_id=api_key_id,
+                    usage_status="missing",
+                )
             except ProviderError as exc:
                 error = exc
+                status = "failed_no_charge" if _is_non_billable_error(exc) else "missing"
+                await _finalize_attempt(
+                    session=session,
+                    limiter=limiter,
+                    registry=registry,
+                    settings=settings,
+                    handle=handle,
+                    api_key_id=api_key_id,
+                    usage_status=status,
+                )
+            except BaseException:
+                await _finalize_attempt(
+                    session=session,
+                    limiter=limiter,
+                    registry=registry,
+                    settings=settings,
+                    handle=handle,
+                    api_key_id=api_key_id,
+                    usage_status="missing",
+                )
+                raise
             else:
                 elapsed = loop.time() - started
                 await resilience.record_success(provider.name, elapsed * 1000)
+                await _finalize_attempt(
+                    session=session,
+                    limiter=limiter,
+                    registry=registry,
+                    settings=settings,
+                    handle=handle,
+                    api_key_id=api_key_id,
+                    usage_status="reported",
+                    response_obj=completion,
+                )
                 if loop.time() >= deadline:
                     raise _provider_error_response(
                         ProviderError("gateway", "Request deadline exceeded", 504)
                     )
-                return completion
+                return completion, provider
 
             last_error = error
             if error.status_code != 400:
@@ -223,14 +520,22 @@ async def _provider_completion(
 
 async def _provider_stream_start(
     request: Request,
+    session: AsyncSession,
+    team: Team,
+    api_key_id: uuid.UUID | None,
+    request_id: str,
+    period: str,
     providers: list[ChatProvider],
     payload: dict[str, Any],
     settings: Any,
     deadline: float,
-) -> tuple[ChatProvider, AsyncIterator[dict[str, Any]], dict[str, Any]]:
+) -> tuple[ChatProvider, AsyncIterator[dict[str, Any]], dict[str, Any], BudgetReservationHandle | None]:
     resilience = request.app.state.resilience
+    limiter = getattr(request.app.state, "budget_limiter", None)
+    registry = request.app.state.providers
     last_error: ProviderError | None = None
     loop = asyncio.get_running_loop()
+    attempt_seq = 0
     for provider_index, provider in enumerate(providers):
         if deadline - loop.time() <= 0:
             last_error = ProviderError("gateway", "Request deadline exceeded", 504)
@@ -250,6 +555,23 @@ async def _provider_stream_start(
             if remaining <= 0:
                 last_error = ProviderError("gateway", "Request deadline exceeded", 504)
                 break
+
+            attempt_seq += 1
+            attempt_type = "fallback" if provider_index > 0 else ("retry" if attempt > 0 else "primary")
+            handle = await _reserve_attempt(
+                session=session,
+                limiter=limiter,
+                registry=registry,
+                settings=settings,
+                team=team,
+                request_id=request_id,
+                period=period,
+                provider=provider,
+                payload=payload,
+                attempt_type=attempt_type,
+                attempt_seq=attempt_seq,
+            )
+
             stream = provider.stream(payload)
             started = loop.time()
             attempt_error: ProviderError | None = None
@@ -277,10 +599,23 @@ async def _provider_stream_start(
                         )
                     else:
                         keep_stream = True
-                        return provider, stream, first_chunk
+                        return provider, stream, first_chunk, handle
             finally:
                 if not keep_stream:
                     await stream.aclose()
+
+            if handle is not None and attempt_error is not None:
+                status = "failed_no_charge" if _is_non_billable_error(attempt_error) else "missing"
+                await _finalize_attempt(
+                    session=session,
+                    limiter=limiter,
+                    registry=registry,
+                    settings=settings,
+                    handle=handle,
+                    api_key_id=api_key_id,
+                    usage_status=status,
+                )
+
             last_error = attempt_error
             if last_error is not None and last_error.status_code != 400:
                 await resilience.record_failure(
@@ -302,6 +637,88 @@ async def _provider_stream_start(
     raise _error(503, "No healthy provider could start a stream", "provider_unavailable")
 
 
+async def _validate_or_repair_completion(
+    *,
+    request: Request,
+    session: AsyncSession,
+    team: Team,
+    api_key_id: uuid.UUID | None,
+    request_id: str,
+    period: str,
+    providers: list[ChatProvider],
+    payload: dict[str, Any],
+    settings: Any,
+    deadline: float,
+    completion: dict[str, Any],
+    mode: str,
+    schema: dict[str, Any] | None,
+) -> dict[str, Any]:
+    choices = completion.get("choices") or []
+    message = (choices[0].get("message") or {}) if choices else {}
+    content = message.get("content")
+    valid, normalized, err = validate_json_output(content, mode, schema)
+    if valid:
+        updated = dict(completion)
+        updated_choices = [dict(choices[0])]
+        updated_msg = dict(message)
+        updated_msg["content"] = normalized
+        updated_choices[0]["message"] = updated_msg
+        updated["choices"] = updated_choices
+        return updated
+
+    # Perform at most ONE automatic repair round, accounted separately as schema_repair.
+    repair_messages = list(payload.get("messages", []))
+    repair_messages.append({"role": "assistant", "content": content or ""})
+    repair_instruction = (
+        f"Your previous output failed validation: {err} "
+        "Respond strictly with valid JSON only, with no markdown fences or extra text."
+    )
+    if schema is not None:
+        repair_instruction += f" Conform to schema: {json.dumps(schema, separators=(',', ':'))}"
+    repair_messages.append({"role": "user", "content": repair_instruction})
+    repair_payload = dict(payload)
+    repair_payload["messages"] = repair_messages
+    repair_payload["stream"] = False
+
+    repaired, _ = await _provider_completion(
+        request,
+        session,
+        team,
+        api_key_id,
+        request_id,
+        period,
+        providers,
+        repair_payload,
+        settings,
+        deadline,
+        attempt_type_override="schema_repair",
+    )
+    r_choices = repaired.get("choices") or []
+    r_message = (r_choices[0].get("message") or {}) if r_choices else {}
+    r_valid, r_normalized, r_err = validate_json_output(r_message.get("content"), mode, schema)
+    if not r_valid:
+        await _record_violation(
+            session,
+            request_id=request_id,
+            team_id=team.id,
+            violation_type="schema_invalid",
+            rule=mode,
+            details={"reason": redact_text(r_err or "validation_failed")[:240]},
+        )
+        raise _error(
+            502,
+            f"Provider output failed JSON schema validation after repair: {r_err}",
+            "schema_validation_failed",
+        )
+    updated = dict(repaired)
+    updated_choices = [dict(r_choices[0])]
+    updated_msg = dict(r_message)
+    updated_msg["content"] = r_normalized
+    updated_choices[0]["message"] = updated_msg
+    updated["choices"] = updated_choices
+    return updated
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     body: ChatCompletionRequest,
@@ -312,10 +729,93 @@ async def chat_completions(
     x_tomato_route: str | None = Header(default=None, alias="X-Tomato-Route"),
 ) -> Any:
     settings = get_settings()
-    registry: ProviderRegistry = request.app.state.providers
+    request_id = f"req_{uuid.uuid4().hex}"
+    api_key_id = getattr(request.state, "api_key_id", None)
     deadline = asyncio.get_running_loop().time() + getattr(
         settings, "request_deadline_seconds", 90.0
     )
+    period = current_budget_period(mode=getattr(settings, "budget_period", "monthly"))
+
+    payload = body.provider_payload()
+
+    # 1. Validate client-provided JSON schema (never resolve remote refs).
+    try:
+        schema_mode, schema_obj = extract_response_format_schema(payload.get("response_format"))
+    except SchemaError as exc:
+        raise _error(400, str(exc), exc.code, error_type="invalid_request_error") from exc
+
+    # 2. Enforce atomic per-key RPM rate limit (counted once per client request, not per retry).
+    limiter = getattr(request.app.state, "budget_limiter", None)
+    if limiter is not None and api_key_id is not None:
+        try:
+            rl = await limiter.check_rpm(api_key_id, team.rpm_limit)
+        except RedisError as exc:
+            raise _error(
+                503,
+                "Distributed rate limiting is unavailable",
+                "rate_limit_unavailable",
+            ) from exc
+        if not rl.allowed:
+            await _record_violation(
+                session,
+                request_id=request_id,
+                team_id=team.id,
+                violation_type="rpm_exceeded",
+                rule=f"rpm_limit={team.rpm_limit}",
+            )
+            raise _error(
+                429,
+                "Rate limit exceeded for API key",
+                "rate_limit_exceeded",
+                error_type="rate_limit_error",
+                headers={"Retry-After": str(rl.retry_after_seconds)},
+            )
+
+    # 3. Guardrails: blocked topics BEFORE any cache lookup or provider call.
+    matched_topic = find_blocked_topic(payload.get("messages", []), team.blocked_topics)
+    if matched_topic is not None:
+        await _record_violation(
+            session,
+            request_id=request_id,
+            team_id=team.id,
+            violation_type="blocked_topic",
+            rule=matched_topic[:120],
+        )
+        raise _error(
+            400,
+            "Request blocked by team content policy",
+            "content_policy_violation",
+            error_type="invalid_request_error",
+        )
+
+    # 4. Guardrails: redact PII from message content and tool payloads before provider calls/traces.
+    payload, redaction_stats = redact_chat_payload(payload)
+    if redaction_stats.total > 0:
+        await _record_violation(
+            session,
+            request_id=request_id,
+            team_id=team.id,
+            violation_type="pii_redacted",
+            rule="pii_redaction",
+            details=redaction_stats.as_dict(),
+        )
+
+    # 5. Enforce bounded max output tokens before reserving budget.
+    _bound_output_tokens(payload, settings)
+
+    # 6. Hydrate team budget counters from durable PostgreSQL records if Redis key is cold.
+    if limiter is not None:
+        try:
+            await limiter.ensure_hydrated(session, team.id, period)
+        except RedisError as exc:
+            raise _error(
+                503,
+                "Distributed budget coordination is unavailable",
+                "budget_unavailable",
+            ) from exc
+
+    # 7. Resolve provider health, chaos exclusions, and team routing policy.
+    registry: ProviderRegistry = request.app.state.providers
     candidates = registry.configured()
     resilience = request.app.state.resilience
     try:
@@ -351,7 +851,6 @@ async def chat_completions(
             )
         )
         policy = policy_result.scalar_one_or_none()
-    payload = body.provider_payload()
     ordered = _provider_order(
         registry,
         candidates,
@@ -359,18 +858,53 @@ async def chat_completions(
         policy.strategy if policy else "cheapest",
         policy.quality_scores if policy else None,
         payload,
-        {
-            name: values.get("observed_latency_ms")
-            for name, values in provider_health.items()
-        },
+        {name: values.get("observed_latency_ms") for name, values in provider_health.items()},
     )
     if not ordered:
         raise _error(503, "No configured healthy provider is available", "provider_unavailable")
 
     try:
+        # Schema-constrained streaming buffers and validates before emitting;
+        # ordinary streaming remains genuinely incremental.
+        if body.stream and schema_mode is not None:
+            return await _buffered_schema_stream(
+                request,
+                session,
+                team,
+                api_key_id,
+                request_id,
+                period,
+                ordered,
+                payload,
+                settings,
+                deadline,
+                schema_mode,
+                schema_obj,
+            )
         if body.stream:
-            return await _stream_completion(request, ordered, payload, settings, deadline)
-        return await _provider_completion(request, ordered, payload, settings, deadline)
+            return await _stream_completion(
+                request, session, team, api_key_id, request_id, period, ordered, payload, settings, deadline
+            )
+        completion, _ = await _provider_completion(
+            request, session, team, api_key_id, request_id, period, ordered, payload, settings, deadline
+        )
+        if schema_mode is not None:
+            completion = await _validate_or_repair_completion(
+                request=request,
+                session=session,
+                team=team,
+                api_key_id=api_key_id,
+                request_id=request_id,
+                period=period,
+                providers=ordered,
+                payload=payload,
+                settings=settings,
+                deadline=deadline,
+                completion=completion,
+                mode=schema_mode,
+                schema=schema_obj,
+            )
+        return completion
     except RedisError as exc:
         raise _error(
             503,
@@ -379,15 +913,91 @@ async def chat_completions(
         ) from exc
 
 
+async def _buffered_schema_stream(
+    request: Request,
+    session: AsyncSession,
+    team: Team,
+    api_key_id: uuid.UUID | None,
+    request_id: str,
+    period: str,
+    providers: list[ChatProvider],
+    payload: dict[str, Any],
+    settings: Any,
+    deadline: float,
+    schema_mode: str,
+    schema_obj: dict[str, Any] | None,
+) -> StreamingResponse:
+    """Buffer a schema-constrained request, validate (+ up to 1 repair), then emit SSE."""
+    non_stream_payload = dict(payload)
+    non_stream_payload["stream"] = False
+    completion, selected = await _provider_completion(
+        request,
+        session,
+        team,
+        api_key_id,
+        request_id,
+        period,
+        providers,
+        non_stream_payload,
+        settings,
+        deadline,
+    )
+    validated = await _validate_or_repair_completion(
+        request=request,
+        session=session,
+        team=team,
+        api_key_id=api_key_id,
+        request_id=request_id,
+        period=period,
+        providers=providers,
+        payload=non_stream_payload,
+        settings=settings,
+        deadline=deadline,
+        completion=completion,
+        mode=schema_mode,
+        schema=schema_obj,
+    )
+    content = ((validated.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+    response_id = validated.get("id", f"chatcmpl-{uuid.uuid4().hex}")
+    created = validated.get("created", int(time.time()))
+    model = validated.get("model", selected.model)
+
+    async def validated_events() -> AsyncIterator[str]:
+        yield _sse_chunk(
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}]},
+            response_id,
+            created,
+            model,
+        )
+        final_chunk: dict[str, Any] = {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        }
+        if validated.get("usage"):
+            final_chunk["usage"] = validated["usage"]
+        yield _sse_chunk(final_chunk, response_id, created, model)
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        validated_events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 async def _stream_completion(
     request: Request,
+    session: AsyncSession,
+    team: Team,
+    api_key_id: uuid.UUID | None,
+    request_id: str,
+    period: str,
     providers: list[ChatProvider],
     payload: dict[str, Any],
     settings: Any,
     deadline: float,
 ) -> StreamingResponse:
-    selected, selected_stream, first_chunk = await _provider_stream_start(
-        request, providers, payload, settings, deadline
+    selected, selected_stream, first_chunk, handle = await _provider_stream_start(
+        request, session, team, api_key_id, request_id, period, providers, payload, settings, deadline
     )
 
     response_id = first_chunk.get("id", f"chatcmpl-{uuid.uuid4().hex}")
@@ -395,6 +1005,10 @@ async def _stream_completion(
     model = first_chunk.get("model", selected.model)
 
     async def events() -> AsyncIterator[str]:
+        stream_usage: dict[str, Any] | None = (
+            first_chunk.get("usage") if isinstance(first_chunk.get("usage"), dict) else None
+        )
+        completed = False
         try:
             yield _sse_chunk(first_chunk, response_id, created, model)
             while True:
@@ -403,26 +1017,49 @@ async def _stream_completion(
                     raise ProviderError("gateway", "Request deadline exceeded", 504)
                 try:
                     async with asyncio.timeout(
-                        min(
-                            _provider_timeout(settings, selected),
-                            remaining,
-                        )
+                        min(_provider_timeout(settings, selected), remaining)
                     ):
                         chunk = await anext(selected_stream)
                 except StopAsyncIteration:
+                    completed = True
                     break
                 except TimeoutError as exc:
                     raise ProviderError(
                         selected.name, f"{selected.name} stream timed out", 504
                     ) from exc
+                if isinstance(chunk.get("usage"), dict):
+                    stream_usage = chunk["usage"]
                 yield _sse_chunk(chunk, response_id, created, model)
         except ProviderError as exc:
             await request.app.state.resilience.record_failure(selected.name)
-            error = {"error": {"message": str(exc), "type": "provider_error", "code": "stream_failed"}}
+            error = {"error": {"message": redact_text(str(exc)), "type": "provider_error", "code": "stream_failed"}}
             yield f"data: {json.dumps(error, separators=(',', ':'))}\n\n"
             return
         finally:
             await selected_stream.aclose()
+            limiter = getattr(request.app.state, "budget_limiter", None)
+            registry = request.app.state.providers
+            if completed and stream_usage is not None:
+                await _finalize_attempt(
+                    session=session,
+                    limiter=limiter,
+                    registry=registry,
+                    settings=settings,
+                    handle=handle,
+                    api_key_id=api_key_id,
+                    usage_status="reported",
+                    response_obj={"usage": stream_usage},
+                )
+            else:
+                await _finalize_attempt(
+                    session=session,
+                    limiter=limiter,
+                    registry=registry,
+                    settings=settings,
+                    handle=handle,
+                    api_key_id=api_key_id,
+                    usage_status="missing",
+                )
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(

@@ -111,7 +111,8 @@ def test_provider_adapters_filter_known_unsupported_request_shapes():
     base = {"messages": [{"role": "user", "content": "hi"}]}
     assert gemini.supports_request(base)
     assert groq.supports_request(base)
-    assert not gemini.supports_request({**base, "response_format": {"type": "json_object"}})
+    assert gemini.supports_request({**base, "response_format": {"type": "json_object"}})
+    assert not gemini.supports_request({**base, "presence_penalty": 0.2})
     assert not groq.supports_request({**base, "presence_penalty": 0.2})
 
 

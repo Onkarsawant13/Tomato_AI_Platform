@@ -45,16 +45,17 @@ Tomato AI Platform is an independent repository and deployment. Work only in thi
 
 ## Phase 3 — Budgets, rate limits and guardrails
 
-- [ ] Atomic per-key RPM enforcement in Redis.
-- [ ] Per-team INR and token budgets.
-- [ ] Reserve estimated maximum usage before every billable attempt, including fallback and repair.
-- [ ] Reconcile from actual provider-reported usage; never fabricate missing usage.
-- [ ] Idempotent usage ledger and durable reservation reconciliation.
-- [ ] Configurable model pricing and currency conversion; OpenAI-compatible 429 limit errors.
-- [ ] Redact phones, emails, Aadhaar-like and PAN-like IDs in all message fields/tool payloads before providers/traces; never log raw keys.
-- [ ] Configurable blocked-topic policy.
-- [ ] JSON-schema response validation and at most one automatic repair.
-- [ ] Schema-constrained streaming buffers/validates before emitting; document tradeoff. Ordinary streaming stays incremental.
+- [x] Atomic per-key RPM enforcement in Redis (sliding window Lua script, fail-closed, Retry-After).
+- [x] Per-team INR (integer micro-INR / Decimal) and token budgets preserving zero values.
+- [x] Reserve estimated maximum usage before every billable attempt, including retry, fallback and schema repair.
+- [x] Reconcile from actual provider-reported usage; never fabricate missing usage; conservative hold on missing/interrupted usage.
+- [x] Idempotent usage ledger and durable reservation reconciliation with Redis cold-start hydration.
+- [x] Configurable model pricing and currency conversion (`USD_TO_INR_RATE`); OpenAI-compatible 429 limit errors.
+- [x] Redact phones, emails, Aadhaar-like and PAN-like IDs in all message fields/tool payloads before providers/traces; never log raw keys.
+- [x] Configurable blocked-topic policy with Unicode NFKC normalization, casefold, and word boundaries.
+- [x] JSON-schema response validation (local-only, no remote `$ref`, bounded complexity) and at most one automatic repair.
+- [x] Schema-constrained streaming buffers/validates before emitting; ordinary streaming stays incremental.
+- [x] Admin governance, usage ledger, and policy violation endpoints verified via pytest (56 passed, 4 skipped).
 
 ## Phase 4 — Semantic cache
 
