@@ -1,0 +1,115 @@
+# Production overlay for AWS EC2 c7i-flex.large (2 vCPU, 4 GiB RAM, x86_64, ap-south-1).
+# Reuses deploy/oracle/Caddyfile directly to avoid duplicating TLS proxy configuration.
+#
+# Usage (from repository root):
+#   docker compose -f docker-compose.yml -f deploy/aws/docker-compose.prod.yml up --build -d
+#
+# Security guarantees:
+# - PostgreSQL and Redis are NOT published on host ports.
+# - Caddy terminates TLS (Let's Encrypt) on 80/443 and forwards to internal nginx:80.
+# - Evaluator chaos hooks stay OFF unless ENABLE_EVAL_HOOKS=true is explicitly set in .env.
+# - Memory limits are sized for a 4 GiB RAM host (measured idle footprint: ~864 MiB total).
+
+services:
+  postgres:
+    ports: !reset []
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  redis:
+    ports: !reset []
+    mem_limit: 192m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  gateway:
+    mem_limit: 1280m
+    environment:
+      ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
+      DEFAULT_MAX_OUTPUT_TOKENS: ${DEFAULT_MAX_OUTPUT_TOKENS:-512}
+      MAX_OUTPUT_TOKENS_CAP: ${MAX_OUTPUT_TOKENS_CAP:-2048}
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  control-plane:
+    mem_limit: 192m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  trace-worker:
+    mem_limit: 192m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  eval-worker:
+    mem_limit: 192m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  refund-agent:
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mcp-server:
+    mem_limit: 192m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  dashboard:
+    mem_limit: 48m
+
+  nginx:
+    ports: !reset []
+    mem_limit: 96m
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?Set PUBLIC_DOMAIN to your free DNS hostname pointing to this EC2 public IP}
+    volumes:
+      - ./deploy/oracle/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      nginx:
+        condition: service_healthy
+    mem_limit: 96m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

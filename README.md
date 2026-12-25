@@ -186,7 +186,8 @@ All numbers below were measured directly in this workspace — nothing is fabric
 
 - [VERIFICATION.md](VERIFICATION.md) — Live end-to-end PASS/FAIL/BLOCKED matrix, observed metrics, and bugs fixed.
 - [DEMO.md](DEMO.md) — 5-minute hackathon judge demo walkthrough.
-- [deploy/oracle/DEPLOY_ORACLE.md](deploy/oracle/DEPLOY_ORACLE.md) — Oracle Cloud Always Free ARM64 deployment guide with Caddy HTTPS.
+- [deploy/aws/DEPLOY_AWS.md](deploy/aws/DEPLOY_AWS.md) — Primary cloud deployment target: AWS EC2 `c7i-flex.large` (`ap-south-1` Mumbai, Ubuntu 24.04 LTS, 64 GB encrypted `gp3`, Caddy HTTPS, cost estimate, budgets, backup/recovery).
+- [deploy/oracle/DEPLOY_ORACLE.md](deploy/oracle/DEPLOY_ORACLE.md) — Alternative Always Free ARM64 deployment guide (Caddyfile reused by AWS).
 
 ## Known Limitations & Free-Tier Constraints
 
