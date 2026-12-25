@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     default_max_output_tokens: int = Field(default=1024, gt=0, le=32768)
     max_output_tokens_cap: int = Field(default=4096, gt=0, le=32768)
     embeddings_model_path: str = "sentence-transformers/all-MiniLM-L6-v2"
+    cache_enabled: bool = True
+    cache_similarity_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
+    cache_ttl_seconds: int = Field(default=3600, gt=0)
     enable_eval_hooks: bool = False
     admin_api_key: str | None = None
     api_key_pepper: str = ""

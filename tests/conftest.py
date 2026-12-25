@@ -199,6 +199,7 @@ async def clients():
     control_plane_app.state.resilience = gateway_app.state.resilience
     gateway_app.state.budget_limiter = TestBudgetLimiter()
     control_plane_app.state.budget_limiter = gateway_app.state.budget_limiter
+    gateway_app.state.embedder = None
     async with (
         AsyncClient(transport=ASGITransport(app=control_plane_app), base_url="http://control") as control,
         AsyncClient(transport=ASGITransport(app=gateway_app), base_url="http://gateway") as gateway,

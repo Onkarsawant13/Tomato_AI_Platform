@@ -59,14 +59,14 @@ Tomato AI Platform is an independent repository and deployment. Work only in thi
 
 ## Phase 4 — Semantic cache
 
-- [ ] Sentence Transformers embeddings and pgvector similarity search.
-- [ ] Configurable threshold and TTL; strict team isolation.
-- [ ] Exact cache before semantic lookup; prompt-version and context-aware matching.
-- [ ] Cache identity/filter includes system messages, model/routing config, generation parameters and policy versions.
-- [ ] Cache hit/miss metrics.
-- [ ] Exclude dynamic, personalized, ambiguous, structured-output, tool-based and identifier-specific inputs conservatively.
-- [ ] Tests cover false hits, negation, different order IDs, cross-team isolation and expired entries.
-- [ ] Document that similarity is heuristic and not a correctness guarantee.
+- [x] Sentence Transformers local-only (`local_files_only=True`) embeddings and pgvector `Vector(384)` similarity search (with SQLite JSON fallback for unit tests).
+- [x] Configurable threshold (`CACHE_SIMILARITY_THRESHOLD`) and TTL (`CACHE_TTL_SECONDS`); strict team isolation.
+- [x] Exact cache before semantic lookup; prompt-version and context-aware matching (`context_hash`).
+- [x] Cache identity/filter includes team ID, system messages, model/routing config, generation parameters and guardrail policy versions.
+- [x] Cache hit/miss/bypass/latency/reference-saving metrics exposed via `/api/admin/cache/analytics`.
+- [x] Exclude dynamic, personalized, ambiguous, multi-turn, structured-output, tool-based, streaming, chaos and identifier-specific inputs conservatively; enforce negation and numeric signature checks.
+- [x] Tests cover exact hit, semantic hit, unrelated miss, negation guard, different order/batch IDs, cross-team isolation, prompt version changes, TTL expiry, and chaos bypass (59 passed, 4 skipped).
+- [x] Documented in code/docs that similarity is heuristic and not a correctness guarantee.
 
 ## Phase 5 — Prompt registry and evaluations
 

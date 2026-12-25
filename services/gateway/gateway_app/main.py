@@ -1,15 +1,17 @@
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI, HTTPException
 from sqlalchemy import text
 
 from tomato_shared.budgets import create_redis_budget_limiter
 from tomato_shared.db import SessionFactory, engine
+from tomato_shared.embeddings import LocalSentenceTransformer
 from tomato_shared.settings import get_settings
 from gateway_app.provider_registry import ProviderRegistry
 from gateway_app.resilience import create_redis_resilience
 
-
+logger = logging.getLogger(__name__)
 providers = ProviderRegistry()
 
 
@@ -27,8 +29,15 @@ async def lifespan(_: FastAPI):
             half_open_probes=settings.circuit_breaker_half_open_probes,
         )
         budget_limiter = await create_redis_budget_limiter(settings.redis_url)
+        embedder = None
+        if settings.cache_enabled:
+            try:
+                embedder = LocalSentenceTransformer(settings.embeddings_model_path)
+            except Exception as exc:
+                logger.warning("Local semantic embedder unavailable (%s); using exact cache only", exc)
         app.state.resilience = resilience
         app.state.budget_limiter = budget_limiter
+        app.state.embedder = embedder
         yield
     finally:
         if budget_limiter is not None:

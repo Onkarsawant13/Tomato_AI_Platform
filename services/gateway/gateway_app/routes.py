@@ -36,6 +36,13 @@ from tomato_shared.models import ApiKey, PolicyViolation, RoutingPolicy, Team
 from tomato_shared.providers.base import ChatProvider, ProviderError
 from tomato_shared.schemas import ChatCompletionRequest
 from tomato_shared.security import hash_api_key, secure_hash_matches
+from tomato_shared.semantic_cache import (
+    build_context_hash,
+    check_cache_eligibility,
+    lookup_cache,
+    record_cache_metric,
+    store_cache_entry,
+)
 from tomato_shared.settings import get_settings
 
 router = APIRouter()
@@ -727,6 +734,8 @@ async def chat_completions(
     session: AsyncSession = Depends(get_session),
     x_tomato_chaos: str | None = Header(default=None, alias="X-Tomato-Chaos"),
     x_tomato_route: str | None = Header(default=None, alias="X-Tomato-Route"),
+    x_tomato_cache: str | None = Header(default=None, alias="X-Tomato-Cache"),
+    x_tomato_prompt_version: str | None = Header(default=None, alias="X-Tomato-Prompt-Version"),
 ) -> Any:
     settings = get_settings()
     request_id = f"req_{uuid.uuid4().hex}"
@@ -851,11 +860,61 @@ async def chat_completions(
             )
         )
         policy = policy_result.scalar_one_or_none()
+    strategy = policy.strategy if policy else "cheapest"
+
+    # 7b. Exact + semantic cache lookup (after auth, RPM, and guardrails).
+    cache_enabled = bool(getattr(settings, "cache_enabled", True))
+    cache_bypass_header = (x_tomato_cache or "").strip().lower() in {"bypass", "no-cache", "off"}
+    eligible_for_cache, normalized_query, cache_reason = check_cache_eligibility(
+        payload,
+        chaos_active=bool(chaos_provider),
+        disable_cache=(not cache_enabled) or cache_bypass_header,
+    )
+    context_hash = ""
+    embedder = getattr(request.app.state, "embedder", None)
+    if hasattr(session, "scalar"):
+        if eligible_for_cache and normalized_query is not None:
+            context_hash = build_context_hash(
+                team_id=team.id,
+                payload=payload,
+                route=selected_route,
+                strategy=strategy,
+                requested_model=body.model,
+                guardrail_policy_version=getattr(team, "guardrail_policy_version", 1),
+                prompt_version=x_tomato_prompt_version,
+            )
+            cache_hit = await lookup_cache(
+                session,
+                embedder,
+                team_id=team.id,
+                payload=payload,
+                context_hash=context_hash,
+                normalized_query=normalized_query,
+                similarity_threshold=float(getattr(settings, "cache_similarity_threshold", 0.92)),
+            )
+            if cache_hit.hit and cache_hit.response is not None:
+                return JSONResponse(
+                    status_code=200,
+                    content=cache_hit.response,
+                    headers={
+                        "X-Tomato-Cache": cache_hit.match_type,
+                        "X-Tomato-Request-Id": request_id,
+                    },
+                )
+        elif chaos_provider or cache_bypass_header:
+            await record_cache_metric(
+                session,
+                team_id=team.id,
+                match_type="bypass",
+                latency_ms=0.0,
+                reason=cache_reason,
+            )
+
     ordered = _provider_order(
         registry,
         candidates,
         body.model,
-        policy.strategy if policy else "cheapest",
+        strategy,
         policy.quality_scores if policy else None,
         payload,
         {name: values.get("observed_latency_ms") for name, values in provider_health.items()},
@@ -885,7 +944,7 @@ async def chat_completions(
             return await _stream_completion(
                 request, session, team, api_key_id, request_id, period, ordered, payload, settings, deadline
             )
-        completion, _ = await _provider_completion(
+        completion, selected_provider = await _provider_completion(
             request, session, team, api_key_id, request_id, period, ordered, payload, settings, deadline
         )
         if schema_mode is not None:
@@ -903,6 +962,28 @@ async def chat_completions(
                 completion=completion,
                 mode=schema_mode,
                 schema=schema_obj,
+            )
+        if eligible_for_cache and normalized_query is not None and context_hash and hasattr(session, "add"):
+            in_tok, out_tok, _, _ = extract_reported_usage(completion)
+            in_p, out_p, _ = _provider_prices(registry, selected_provider.name)
+            fx = getattr(settings, "usd_to_inr_rate", Decimal("84.0"))
+            saved_micro = (
+                compute_reference_cost_micro_inr(in_tok, out_tok, in_p, out_p, fx)
+                if (in_tok is not None and out_tok is not None)
+                else None
+            )
+            await store_cache_entry(
+                session,
+                embedder,
+                team_id=team.id,
+                context_hash=context_hash,
+                normalized_query=normalized_query,
+                response_payload=completion,
+                provider=selected_provider.name,
+                model=selected_provider.model,
+                prompt_version=x_tomato_prompt_version,
+                reference_cost_micro_inr=saved_micro,
+                ttl_seconds=int(getattr(settings, "cache_ttl_seconds", 3600)),
             )
         return completion
     except RedisError as exc:

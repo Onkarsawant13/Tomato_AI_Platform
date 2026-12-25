@@ -1,7 +1,8 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, JSON, Numeric, String, Uuid, UniqueConstraint, func
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, JSON, Numeric, String, Text, Uuid, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -148,4 +149,45 @@ class PolicyViolation(Base):
     details: Mapped[dict] = mapped_column(
         JSON().with_variant(JSONB, "postgresql"), default=dict, nullable=False
     )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SemanticCacheEntry(Base):
+    __tablename__ = "semantic_cache"
+    __table_args__ = (UniqueConstraint("team_id", "exact_key", name="uq_semantic_cache_team_exact"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    context_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    exact_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    normalized_query: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[list[float] | None] = mapped_column(
+        JSON().with_variant(Vector(384), "postgresql"), nullable=True
+    )
+    response_payload: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    prompt_version: Mapped[str | None] = mapped_column(String(120))
+    reference_cost_micro_inr: Mapped[int | None] = mapped_column(BigInteger)
+    hit_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class CacheMetricEvent(Base):
+    __tablename__ = "cache_metric_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    match_type: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    latency_ms: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    similarity: Mapped[float | None] = mapped_column(Float)
+    saved_reference_micro_inr: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    reason: Mapped[str] = mapped_column(String(120), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

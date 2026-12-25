@@ -11,6 +11,7 @@ from tomato_shared.db import get_session
 from tomato_shared.models import ApiKey, PolicyViolation, RoutingPolicy, Team, UsageLedger
 from tomato_shared.schemas import EvalTeamRequest, GovernanceUpdateRequest, RoutingPolicyRequest
 from tomato_shared.security import create_api_key
+from tomato_shared.semantic_cache import get_cache_analytics
 from tomato_shared.settings import get_settings
 
 router = APIRouter()
@@ -305,3 +306,15 @@ async def list_policy_violations(
             for row in rows
         ]
     }
+
+
+@router.get("/api/admin/cache/analytics")
+async def cache_analytics(
+    team_id: uuid.UUID | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    data = await get_cache_analytics(session, team_id=team_id)
+    data["saved_reference_inr"] = micro_inr_to_inr_str(data["saved_reference_micro_inr"])
+    return data
