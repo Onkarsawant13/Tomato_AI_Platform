@@ -11,7 +11,7 @@ body {
 }
 
 .shell {
-  max-width: 860px;
+  max-width: 1080px;
   margin: 0 auto;
   padding: 48px 24px;
 }
@@ -60,6 +60,83 @@ nav a.active {
   border: 1px solid #e5e7eb;
   border-radius: 12px;
   background: white;
+}
+
+.wide {
+  width: 100%;
+}
+
+.admin-login,
+.policy-form {
+  display: grid;
+  gap: 12px;
+}
+
+.admin-login input,
+.policy-form input,
+.policy-form select {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 6px;
+  padding: 9px 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 7px;
+  background: white;
+  color: inherit;
+}
+
+.policy-form {
+  width: 100%;
+  max-width: 600px;
+}
+
+.quality-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+button {
+  width: fit-content;
+  padding: 9px 14px;
+  border: 0;
+  border-radius: 7px;
+  color: white;
+  background: #991b1b;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.link-button {
+  padding: 0;
+  color: #991b1b;
+  background: transparent;
+  text-decoration: underline;
+}
+
+.table-wrap {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+th,
+td {
+  padding: 10px 8px;
+  border-bottom: 1px solid #e5e7eb;
+  white-space: nowrap;
+}
+
+.policy-list {
+  margin-top: 0;
 }
 
 .status {

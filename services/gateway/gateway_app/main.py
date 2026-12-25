@@ -4,7 +4,9 @@ from fastapi import FastAPI, HTTPException
 from sqlalchemy import text
 
 from tomato_shared.db import SessionFactory, engine
+from tomato_shared.settings import get_settings
 from gateway_app.provider_registry import ProviderRegistry
+from gateway_app.resilience import create_redis_resilience
 
 
 providers = ProviderRegistry()
@@ -13,9 +15,22 @@ providers = ProviderRegistry()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await providers.open()
-    yield
-    await providers.close()
-    await engine.dispose()
+    resilience = None
+    try:
+        settings = get_settings()
+        resilience = await create_redis_resilience(
+            settings.redis_url,
+            threshold=settings.circuit_breaker_failure_threshold,
+            cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+            half_open_probes=settings.circuit_breaker_half_open_probes,
+        )
+        app.state.resilience = resilience
+        yield
+    finally:
+        if resilience is not None:
+            await resilience.close()
+        await providers.close()
+        await engine.dispose()
 
 
 app = FastAPI(title="Tomato Gateway", version="0.1.0", lifespan=lifespan)

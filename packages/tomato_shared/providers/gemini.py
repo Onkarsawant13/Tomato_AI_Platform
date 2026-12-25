@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from tomato_shared.providers.base import ProviderError
+from tomato_shared.providers.base import ProviderError, parse_retry_after
 
 
 def _text_content(content: Any) -> str:
@@ -155,6 +155,10 @@ def _completion(response: dict[str, Any], model: str) -> dict[str, Any]:
 
 class GeminiProvider:
     name = "gemini"
+    _supported_request_fields = {
+        "model", "messages", "stream", "temperature", "top_p", "max_tokens",
+        "max_completion_tokens", "stop", "tools", "tool_choice",
+    }
 
     def __init__(self, api_key: str | None, base_url: str, model: str, client: httpx.AsyncClient):
         self.api_key = api_key
@@ -165,6 +169,13 @@ class GeminiProvider:
     def _ensure_configured(self) -> None:
         if not self.api_key or not self.model:
             raise ProviderError(self.name, "Gemini provider is not configured", 503)
+
+    def supports_request(self, request: dict[str, Any]) -> bool:
+        return (
+            request.get("n", 1) == 1
+            and not request.get("response_format")
+            and all(key in self._supported_request_fields for key, value in request.items() if value is not None)
+        )
 
     def _url(self, streaming: bool) -> str:
         method = "streamGenerateContent" if streaming else "generateContent"
@@ -184,7 +195,12 @@ class GeminiProvider:
         except httpx.HTTPError as exc:
             raise ProviderError(self.name, "Gemini request failed", 502) from exc
         if response.is_error:
-            raise ProviderError(self.name, "Gemini provider returned an error", response.status_code)
+            raise ProviderError(
+                self.name,
+                "Gemini provider returned an error",
+                response.status_code,
+                parse_retry_after(response.headers.get("Retry-After")),
+            )
         try:
             return _completion(response.json(), self.model)
         except (ValueError, KeyError, TypeError) as exc:
@@ -204,7 +220,12 @@ class GeminiProvider:
             ) as response:
                 if response.is_error:
                     await response.aread()
-                    raise ProviderError(self.name, "Gemini provider returned an error", response.status_code)
+                    raise ProviderError(
+                        self.name,
+                        "Gemini provider returned an error",
+                        response.status_code,
+                        parse_retry_after(response.headers.get("Retry-After")),
+                    )
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue

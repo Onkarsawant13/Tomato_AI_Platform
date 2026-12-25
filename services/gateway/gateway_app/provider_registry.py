@@ -1,3 +1,5 @@
+import json
+
 import httpx
 
 from tomato_shared.providers.base import ChatProvider
@@ -66,11 +68,43 @@ class ProviderRegistry:
     def order_by_configured_cost(
         self,
         candidates: list[ChatProvider],
+        request: dict[str, object] | None = None,
     ) -> list[ChatProvider]:
+        request = request or {}
+        messages = request.get("messages", [])
+        serialized_messages = json.dumps(messages, separators=(",", ":"), default=str)
+        estimated_input_tokens = max(1, len(serialized_messages) // 4)
+        estimated_output_tokens = int(
+            request.get("max_completion_tokens", request.get("max_tokens", 1024)) or 1024
+        )
+
         def cost(provider: ChatProvider) -> tuple[float, str]:
             input_price, output_price = self.prices.get(provider.name, (None, None))
             if input_price is None or output_price is None:
                 return float("inf"), provider.name
-            return input_price + output_price, provider.name
+            estimated_usd = (
+                estimated_input_tokens * input_price
+                + estimated_output_tokens * output_price
+            ) / 1_000_000
+            return estimated_usd, provider.name
 
         return sorted(candidates, key=cost)
+
+    def order_by_observed_latency(
+        self,
+        candidates: list[ChatProvider],
+        observed_latency: dict[str, float | None] | None = None,
+    ) -> list[ChatProvider]:
+        observed_latency = observed_latency or {}
+        cold_start_order = {"gemini": 0, "groq": 1}
+        return sorted(
+            candidates,
+            key=lambda provider: (
+                observed_latency.get(provider.name) is None,
+                observed_latency.get(provider.name)
+                if observed_latency.get(provider.name) is not None
+                else float("inf"),
+                cold_start_order.get(provider.name, 2),
+                provider.name,
+            ),
+        )

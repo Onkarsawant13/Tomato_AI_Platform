@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Uuid, func
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Uuid, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -23,8 +23,8 @@ class Team(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     api_keys: Mapped[list["ApiKey"]] = relationship(back_populates="team", cascade="all, delete-orphan")
-    routing_policy: Mapped["RoutingPolicy | None"] = relationship(
-        back_populates="team", cascade="all, delete-orphan", uselist=False
+    routing_policies: Mapped[list["RoutingPolicy"]] = relationship(
+        back_populates="team", cascade="all, delete-orphan"
     )
 
 
@@ -61,12 +61,16 @@ class Provider(Base):
 
 class RoutingPolicy(Base):
     __tablename__ = "routing_policies"
+    __table_args__ = (UniqueConstraint("team_id", "route", name="uq_routing_policy_team_route"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     team_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, unique=True
+        Uuid(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False, index=True
     )
     strategy: Mapped[str] = mapped_column(String(32), default="cheapest", nullable=False)
     route: Mapped[str] = mapped_column(String(120), default="default", nullable=False)
+    quality_scores: Mapped[dict[str, float]] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), default=dict, nullable=False
+    )
 
-    team: Mapped[Team] = relationship(back_populates="routing_policy")
+    team: Mapped[Team] = relationship(back_populates="routing_policies")

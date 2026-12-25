@@ -1,4 +1,5 @@
 import pytest
+import asyncio
 
 from gateway_app.main import app as gateway_app
 from gateway_app import routes
@@ -40,6 +41,19 @@ class FakeProvider:
             raise self.error
         for chunk in self.stream_chunks:
             yield chunk
+
+
+class SequenceProvider(FakeProvider):
+    def __init__(self, name, errors, **kwargs):
+        super().__init__(name, **kwargs)
+        self.errors = list(errors)
+
+    async def complete(self, request):
+        self.calls += 1
+        self.received.append(request)
+        if self.errors:
+            raise self.errors.pop(0)
+        return self.completion
 
 
 class FakeRegistry:
@@ -154,14 +168,182 @@ async def test_evaluator_chaos_skips_named_provider_and_falls_back(
     assert response.status_code == 200
     assert failed.calls == 0
     assert fallback.calls == 1
+    assert await gateway_app.state.resilience.circuit_state(failed_name) == "CLOSED"
 
 
 @pytest.mark.asyncio
-async def test_stream_fallback_occurs_before_first_chunk(clients):
+async def test_retries_transient_server_error_within_provider_limit(clients, monkeypatch):
+    control, gateway, sessions = clients
+    api_key, _ = await _create_key(control, sessions)
+    from tomato_shared.providers.base import ProviderError
+    from tomato_shared.settings import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "provider_max_retries", 1)
+    monkeypatch.setattr(settings, "retry_backoff_base_seconds", 0)
+    monkeypatch.setattr(settings, "retry_backoff_max_seconds", 0)
+    provider = SequenceProvider(
+        "gemini",
+        [ProviderError("gemini", "server unavailable", 503)],
+    )
+    gateway_app.state.providers = FakeRegistry([provider])
+    response = await gateway.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": "auto", "messages": [{"role": "user", "content": "hello"}]},
+    )
+    assert response.status_code == 200
+    assert provider.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_falls_back_without_retrying_same_provider(clients, monkeypatch):
+    control, gateway, sessions = clients
+    api_key, _ = await _create_key(control, sessions)
+    from tomato_shared.providers.base import ProviderError
+    from tomato_shared.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "provider_max_retries", 3)
+    limited = SequenceProvider("gemini", [ProviderError("gemini", "quota limited", 429)])
+    fallback = FakeProvider("groq")
+    gateway_app.state.providers = FakeRegistry([limited, fallback])
+    response = await gateway.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": "auto", "messages": [{"role": "user", "content": "hello"}]},
+    )
+    assert response.status_code == 200
+    assert limited.calls == 1
+    assert fallback.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_provider_timeout_falls_back_within_request_deadline(clients, monkeypatch):
+    control, gateway, sessions = clients
+    api_key, _ = await _create_key(control, sessions)
+    from tomato_shared.settings import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "provider_max_retries", 0)
+    monkeypatch.setattr(settings, "gemini_provider_timeout_seconds", 0.01)
+    monkeypatch.setattr(settings, "request_deadline_seconds", 1)
+
+    class SlowProvider(FakeProvider):
+        async def complete(self, request):
+            self.calls += 1
+            await asyncio.sleep(0.05)
+            return self.completion
+
+    slow = SlowProvider("gemini")
+    fallback = FakeProvider("groq")
+    gateway_app.state.providers = FakeRegistry([slow, fallback])
+    response = await gateway.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": "auto", "messages": [{"role": "user", "content": "hello"}]},
+    )
+    assert response.status_code == 200
+    assert slow.calls == 1
+    assert fallback.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_overall_deadline_prevents_later_provider_attempt(clients, monkeypatch):
+    control, gateway, sessions = clients
+    api_key, _ = await _create_key(control, sessions)
+    from tomato_shared.settings import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "provider_max_retries", 0)
+    monkeypatch.setattr(settings, "gemini_provider_timeout_seconds", 1)
+    monkeypatch.setattr(settings, "request_deadline_seconds", 0.05)
+    monkeypatch.setattr(routes, "get_settings", lambda: settings)
+
+    class SlowProvider(FakeProvider):
+        async def complete(self, request):
+            self.calls += 1
+            await asyncio.sleep(0.1)
+            return self.completion
+
+    class SlowFallback(FakeProvider):
+        async def complete(self, request):
+            self.calls += 1
+            await asyncio.sleep(0.02)
+            return self.completion
+
+    slow = SlowProvider("gemini")
+    fallback = SlowFallback("groq")
+    gateway_app.state.providers = FakeRegistry([slow, fallback])
+    response = await gateway.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": "auto", "messages": [{"role": "user", "content": "hello"}]},
+    )
+    assert response.status_code == 504
+    assert slow.calls == fallback.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_all_open_circuits_return_provider_unavailable(clients):
+    control, gateway, sessions = clients
+    api_key, _ = await _create_key(control, sessions)
+    first, second = FakeProvider("gemini"), FakeProvider("groq")
+    gateway_app.state.providers = FakeRegistry([first, second])
+    gateway_app.state.resilience.states.update({"gemini": "OPEN", "groq": "OPEN"})
+    response = await gateway.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": "auto", "messages": [{"role": "user", "content": "hello"}]},
+    )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "provider_unavailable"
+    assert first.calls == second.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_interrupted_stream_does_not_switch_provider(clients):
     control, gateway, sessions = clients
     api_key, _ = await _create_key(control, sessions)
     from tomato_shared.providers.base import ProviderError
 
+    class InterruptedProvider(FakeProvider):
+        async def stream(self, request):
+            self.calls += 1
+            try:
+                yield self.stream_chunks[0]
+                raise ProviderError(self.name, "upstream disconnected", 502)
+            finally:
+                self.closed = True
+
+    interrupted = InterruptedProvider("gemini")
+    interrupted.closed = False
+    fallback = FakeProvider("groq")
+    gateway_app.state.providers = FakeRegistry([interrupted, fallback])
+    response = await gateway.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={
+            "model": "auto",
+            "stream": True,
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+    assert response.status_code == 200
+    assert "stream_failed" in response.text
+    assert "data: [DONE]" not in response.text
+    assert interrupted.calls == 1
+    assert interrupted.closed
+    assert fallback.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_fallback_occurs_before_first_chunk(clients, monkeypatch):
+    control, gateway, sessions = clients
+    api_key, _ = await _create_key(control, sessions)
+    from tomato_shared.providers.base import ProviderError
+    from tomato_shared.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "provider_max_retries", 0)
     failed = FakeProvider("gemini", error=ProviderError("gemini", "temporarily unavailable", 503))
     fallback = FakeProvider("gemini")
     gateway_app.state.providers = FakeRegistry([failed, fallback])

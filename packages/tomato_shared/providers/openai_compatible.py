@@ -4,7 +4,7 @@ from typing import Any
 
 import httpx
 
-from tomato_shared.providers.base import ProviderError
+from tomato_shared.providers.base import ProviderError, parse_retry_after
 
 
 class OpenAICompatibleProvider:
@@ -55,6 +55,7 @@ class OpenAICompatibleProvider:
                 self.name,
                 self._error_message("request"),
                 response.status_code,
+                parse_retry_after(response.headers.get("Retry-After")),
             )
         try:
             return response.json()
@@ -76,6 +77,7 @@ class OpenAICompatibleProvider:
                         self.name,
                         self._error_message("stream"),
                         response.status_code,
+                        parse_retry_after(response.headers.get("Retry-After")),
                     )
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):

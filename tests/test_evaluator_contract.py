@@ -44,3 +44,36 @@ async def test_eval_providers_contract_is_exact(clients):
     response = await control.get("/api/eval/providers")
     assert response.status_code == 200
     assert response.json() == {"providers": ["gemini", "groq"]}
+
+
+@pytest.mark.asyncio
+async def test_admin_provider_health_requires_auth_and_reports_unobserved_values_truthfully(
+    clients, monkeypatch
+):
+    control, _, _ = clients
+    settings = type(
+        "Settings",
+        (),
+        {
+            "admin_api_key": "admin-secret",
+            "gemini_api_key": "configured",
+            "gemini_model": "gemini-3.5-flash-lite",
+            "groq_api_key": "configured",
+            "groq_model": "openai/gpt-oss-20b",
+        },
+    )()
+    monkeypatch.setattr("control_plane_app.routes.get_settings", lambda: settings)
+
+    denied = await control.get("/api/admin/providers/health")
+    assert denied.status_code == 401
+
+    response = await control.get(
+        "/api/admin/providers/health",
+        headers={"Authorization": "Bearer admin-secret"},
+    )
+    assert response.status_code == 200
+    providers = response.json()["providers"]
+    assert [item["name"] for item in providers] == ["gemini", "groq"]
+    assert all(item["availability"] == "unknown" for item in providers)
+    assert all(item["observed_latency_ms"] is None for item in providers)
+    assert all(item["failure_count"] == 0 and item["fallback_count"] == 0 for item in providers)

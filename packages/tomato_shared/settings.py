@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,6 +24,16 @@ class Settings(BaseSettings):
     enable_eval_hooks: bool = False
     admin_api_key: str | None = None
     api_key_pepper: str = ""
+    provider_max_retries: int = Field(default=1, ge=0, le=10)
+    provider_timeout_seconds: float = Field(default=35.0, gt=0)
+    gemini_provider_timeout_seconds: float = Field(default=35.0, gt=0)
+    groq_provider_timeout_seconds: float = Field(default=35.0, gt=0)
+    request_deadline_seconds: float = Field(default=90.0, gt=0)
+    retry_backoff_base_seconds: float = Field(default=0.15, ge=0)
+    retry_backoff_max_seconds: float = Field(default=2.0, ge=0)
+    circuit_breaker_failure_threshold: int = Field(default=3, ge=1)
+    circuit_breaker_cooldown_seconds: float = Field(default=30.0, ge=0)
+    circuit_breaker_half_open_probes: int = Field(default=1, ge=1)
     log_level: str = "INFO"
 
 

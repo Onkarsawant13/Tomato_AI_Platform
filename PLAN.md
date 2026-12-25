@@ -19,15 +19,29 @@ Tomato AI Platform is an independent repository and deployment. Work only in thi
 
 ## Phase 2 — Routing, resilience and evaluator chaos verification
 
-- [ ] Per-team/per-route `cheapest`, `fastest`, and `best_quality` routing.
-- [ ] Filter unavailable and incompatible models before ranking.
-- [ ] Fallback for 429, 5xx and timeouts with bounded retries, jittered exponential backoff and overall request deadline.
-- [ ] Redis-backed closed/open/half-open circuit breakers with limited half-open probes.
-- [ ] Rank using observed latency and configured/evaluated quality.
-- [ ] Ensure fallback happens before first SSE chunk; never splice partial outputs from providers.
-- [ ] With `ENABLE_EVAL_HOOKS=true`, chaos header `X-Tomato-Chaos: fail-provider=<name>` consistently skips/fails the provider through all attempts, falls back, bypasses cache, and does not change global breaker state.
-- [ ] Unknown model identifiers, including `auto`, follow team policy.
-- [ ] Evaluator hooks remain disabled by default; public enablement includes global spend/safety limits that preserve contract.
+- [x] Per-team/per-route `cheapest`, `fastest`, and `best_quality` routing; `X-Tomato-Route` selects a route and unknown routes use `default`.
+- [x] Filter unconfigured, open-circuit and request-incompatible providers before ranking.
+- [x] Fallback for 429, 5xx, connection failures and timeouts with bounded retries, jittered exponential backoff and an overall request deadline; 429 is not retried against the same free-tier provider.
+- [x] Redis-backed closed/open/half-open circuit breakers with atomic cooldown and limited recovery probes.
+- [x] Rank by estimated reference cost, observed latency with deterministic cold-start ranking, and configurable quality scores.
+- [x] Ensure fallback happens before the first SSE event; never splice partial output from another provider; close streams on interruption/cancellation.
+- [x] With `ENABLE_EVAL_HOOKS=true`, chaos header `X-Tomato-Chaos: fail-provider=<name>` consistently excludes the provider and leaves its global breaker state untouched. The current implementation has no response cache.
+- [x] Unknown model identifiers, including `auto`, follow the resolved team/route policy; explicit configured model IDs are preferred with compatible fallback.
+- [x] Evaluator hooks remain disabled by default. Phase 3 budgets and safety/guardrail enforcement are deliberately out of scope.
+- [x] Authenticated admin endpoints manage team route policies and expose actual provider health observations; the dashboard reports unknown/no observation rather than fabricated metrics and permits route policy editing.
+- [x] Add migration `0003_route_policies` to preserve existing team defaults while allowing multiple routes and per-provider quality scores.
+- [x] Bind local ingress and database/Redis host ports to loopback; require a unique PostgreSQL password and refuse non-HTTPS admin-key submission to non-loopback hosts.
+
+### Phase 2 verification record
+
+| Command | Result |
+| --- | --- |
+| `.\.venv311\Scripts\python.exe -m pytest -q` | 41 passed, 2 live-provider tests skipped because host credentials were unavailable. Redis-backed breaker concurrency/recovery integration passed against local Redis. |
+| `npm --prefix frontend run build` | Passed after the admin credential HTTPS guard; TypeScript and Vite production build completed. |
+| `docker compose config --quiet` | Passed with required PostgreSQL password interpolation and loopback port bindings. |
+| `docker compose up --build -d` | Passed; additive migration service completed before gateway/control-plane startup. Existing named database and Redis volumes were retained. |
+| `docker compose ps` | PostgreSQL, Redis, dashboard, gateway, control plane and Nginx healthy; host-published database, Redis and ingress ports show `127.0.0.1` bindings. |
+| `.\.venv311\Scripts\python.exe -m pytest -q tests\test_real_provider_smoke.py` | 2 skipped because credentials were not present in the host environment. Earlier Phase 1 container smoke verified Gemini; Groq remains unverified live until credentials are supplied. |
 
 ## Phase 3 — Budgets, rate limits and guardrails
 
@@ -101,7 +115,7 @@ Tomato AI Platform is an independent repository and deployment. Work only in thi
 - [ ] `GET /api/eval/providers` returns exactly `{"providers":["gemini","groq"]}`.
 - [ ] `POST /v1/chat/completions` accepts `Authorization: Bearer <api_key>`, `stream: true`, and tools.
 - [ ] `X-Tomato-Chaos: fail-provider=<name>` fails/skips named provider consistently on each attempt and falls back to another healthy provider.
-- [ ] Chaos mode bypasses cached output and never poisons global circuit-breaker state.
+- [x] Chaos mode does not poison global circuit-breaker state. No response cache currently exists, so there is no cached output to bypass.
 - [ ] Unrecognized models, especially `auto`, route using team policy.
 - [ ] Evaluator hooks/chaos are enabled only by `ENABLE_EVAL_HOOKS=true`; default is disabled.
 - [ ] When enabled publicly, global safety limits prevent uncontrolled spend without breaking the documented evaluator contract.

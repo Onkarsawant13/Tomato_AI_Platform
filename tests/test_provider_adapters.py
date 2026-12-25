@@ -276,7 +276,11 @@ async def test_groq_rate_limit_is_returned_without_provider_retry():
     def handler(_):
         nonlocal calls
         calls += 1
-        return httpx.Response(429, json={"error": {"message": "rate limit"}})
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "2"},
+            json={"error": {"message": "rate limit"}},
+        )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         provider = GroqProvider("groq-secret", "https://provider.test/v1", "openai/gpt-oss-20b", client)
@@ -284,6 +288,7 @@ async def test_groq_rate_limit_is_returned_without_provider_retry():
             await provider.complete({"messages": [{"role": "user", "content": "hello"}]})
 
     assert error.value.status_code == 429
+    assert error.value.retry_after_seconds == 2
     assert calls == 1
 
 
