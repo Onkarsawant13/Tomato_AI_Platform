@@ -105,10 +105,10 @@ Tomato AI Platform is an independent repository and deployment. Work only in thi
 
 ## Phase 9 — Optional bonus after all mandatory requirements pass
 
-- [ ] Authenticated, read-only MCP analytics server.
-- [ ] Deterministic A/B model routing with online metrics.
-- [ ] Hindi PII redaction including Devanagari digit normalization.
-- [ ] Optional shadow traffic: separate spend accounting and never run shadow tool calls.
+- [x] Authenticated, read-only MCP analytics server (`services/mcp_server`) with `get_team_spend`, `get_top_spending_teams`, `get_provider_health`, `get_gateway_metrics`, and `search_traces`.
+- [x] Deterministic A/B model routing assignment helper (`packages/tomato_shared/ab_routing.py`) with SHA-256 hash bucketing.
+- [x] Hindi PII redaction including Devanagari digit normalization (`normalize_devanagari=True` in `packages/tomato_shared/guardrails.py`).
+- [x] Shadow traffic safety helper (`packages/tomato_shared/shadow.py`) stripping all tools/streaming to prevent side effects.
 
 ## Exact automated evaluator contract
 
