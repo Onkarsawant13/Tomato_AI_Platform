@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from tomato_shared.providers.base import ProviderError
+from tomato_shared.providers.base import ProviderError, parse_retry_after
 
 
 def _text_content(content: Any) -> str:
@@ -49,7 +49,17 @@ def _gemini_request(request: dict[str, Any]) -> dict[str, Any]:
                     args = json.loads(function.get("arguments") or "{}")
                 except json.JSONDecodeError as exc:
                     raise ProviderError("gemini", "Tool call arguments must be valid JSON", 400) from exc
-                parts.append({"functionCall": {"name": name, "args": args}})
+                call_payload: dict[str, Any] = {"name": name, "args": args}
+                if tool_call.get("id"):
+                    call_payload["id"] = tool_call["id"]
+                part_obj: dict[str, Any] = {"functionCall": call_payload}
+                thought_sig = (
+                    (tool_call.get("extra_content") or {}).get("google", {}).get("thought_signature")
+                    or tool_call.get("thought_signature")
+                    or "skip_thought_signature_validator"
+                )
+                part_obj["thoughtSignature"] = thought_sig
+                parts.append(part_obj)
         text = _text_content(message.get("content"))
         if text:
             parts.append({"text": text})
@@ -73,6 +83,21 @@ def _gemini_request(request: dict[str, Any]) -> dict[str, Any]:
             generation_config[target] = request[source]
     if generation_config:
         output["generationConfig"] = generation_config
+
+    response_format = request.get("response_format")
+    if isinstance(response_format, dict) and response_format.get("type") in {"json_object", "json_schema"}:
+        gc = output.setdefault("generationConfig", {})
+        gc["responseMimeType"] = "application/json"
+        if response_format.get("type") == "json_schema":
+            schema_obj = (response_format.get("json_schema") or {}).get("schema")
+            if isinstance(schema_obj, dict):
+                system_parts.append({
+                    "text": (
+                        "Respond strictly with a valid JSON value conforming to this JSON Schema: "
+                        + json.dumps(schema_obj, separators=(",", ":"))
+                    )
+                })
+                output["systemInstruction"] = {"parts": system_parts}
 
     tools = []
     for tool in request.get("tools", []):
@@ -114,14 +139,17 @@ def _completion(response: dict[str, Any], model: str) -> dict[str, Any]:
             text_parts.append(part["text"])
         call = part.get("functionCall")
         if call:
-            tool_calls.append({
-                "id": f"call_{uuid.uuid4().hex}",
+            tc: dict[str, Any] = {
+                "id": call.get("id") or f"call_{uuid.uuid4().hex}",
                 "type": "function",
                 "function": {
                     "name": call["name"],
                     "arguments": json.dumps(call.get("args", {}), separators=(",", ":")),
                 },
-            })
+            }
+            if part.get("thoughtSignature"):
+                tc["extra_content"] = {"google": {"thought_signature": part["thoughtSignature"]}}
+            tool_calls.append(tc)
     message: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts) or None}
     if tool_calls:
         message["tool_calls"] = tool_calls
@@ -155,6 +183,10 @@ def _completion(response: dict[str, Any], model: str) -> dict[str, Any]:
 
 class GeminiProvider:
     name = "gemini"
+    _supported_request_fields = {
+        "model", "messages", "stream", "temperature", "top_p", "max_tokens",
+        "max_completion_tokens", "stop", "tools", "tool_choice", "response_format",
+    }
 
     def __init__(self, api_key: str | None, base_url: str, model: str, client: httpx.AsyncClient):
         self.api_key = api_key
@@ -165,6 +197,18 @@ class GeminiProvider:
     def _ensure_configured(self) -> None:
         if not self.api_key or not self.model:
             raise ProviderError(self.name, "Gemini provider is not configured", 503)
+
+    def supports_request(self, request: dict[str, Any]) -> bool:
+        response_format = request.get("response_format")
+        fmt_ok = not response_format or (
+            isinstance(response_format, dict)
+            and response_format.get("type") in {"text", "json_object", "json_schema"}
+        )
+        return (
+            request.get("n", 1) == 1
+            and fmt_ok
+            and all(key in self._supported_request_fields for key, value in request.items() if value is not None)
+        )
 
     def _url(self, streaming: bool) -> str:
         method = "streamGenerateContent" if streaming else "generateContent"
@@ -184,7 +228,12 @@ class GeminiProvider:
         except httpx.HTTPError as exc:
             raise ProviderError(self.name, "Gemini request failed", 502) from exc
         if response.is_error:
-            raise ProviderError(self.name, "Gemini provider returned an error", response.status_code)
+            raise ProviderError(
+                self.name,
+                "Gemini provider returned an error",
+                response.status_code,
+                parse_retry_after(response.headers.get("Retry-After")),
+            )
         try:
             return _completion(response.json(), self.model)
         except (ValueError, KeyError, TypeError) as exc:
@@ -204,7 +253,12 @@ class GeminiProvider:
             ) as response:
                 if response.is_error:
                     await response.aread()
-                    raise ProviderError(self.name, "Gemini provider returned an error", response.status_code)
+                    raise ProviderError(
+                        self.name,
+                        "Gemini provider returned an error",
+                        response.status_code,
+                        parse_retry_after(response.headers.get("Retry-After")),
+                    )
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue

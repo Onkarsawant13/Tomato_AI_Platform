@@ -6,9 +6,9 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-tomato}
       POSTGRES_USER: ${POSTGRES_USER:-tomato}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tomato_dev_only}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a unique POSTGRES_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro
@@ -23,7 +23,7 @@ services:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -39,7 +39,7 @@ services:
       dockerfile: services/gateway/Dockerfile
     command: ["alembic", "-c", "alembic.ini", "upgrade", "head"]
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato_dev_only}@postgres:5432/${POSTGRES_DB:-tomato}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato}
     depends_on:
       postgres:
         condition: service_healthy
@@ -50,7 +50,7 @@ services:
       context: .
       dockerfile: services/gateway/Dockerfile
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato_dev_only}@postgres:5432/${POSTGRES_DB:-tomato}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_BASE_URL: ${GEMINI_BASE_URL:-https://generativelanguage.googleapis.com/v1beta}
@@ -59,8 +59,25 @@ services:
       GROQ_BASE_URL: ${GROQ_BASE_URL:-https://api.groq.com/openai/v1}
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
       EMBEDDINGS_MODEL_PATH: ${EMBEDDINGS_MODEL_PATH:-sentence-transformers/all-MiniLM-L6-v2}
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+      CACHE_SIMILARITY_THRESHOLD: ${CACHE_SIMILARITY_THRESHOLD:-0.92}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-3600}
+      USD_TO_INR_RATE: ${USD_TO_INR_RATE:-84.0}
+      BUDGET_PERIOD: ${BUDGET_PERIOD:-monthly}
+      DEFAULT_MAX_OUTPUT_TOKENS: ${DEFAULT_MAX_OUTPUT_TOKENS:-1024}
+      MAX_OUTPUT_TOKENS_CAP: ${MAX_OUTPUT_TOKENS_CAP:-4096}
       ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
       API_KEY_PEPPER: ${API_KEY_PEPPER:-}
+      PROVIDER_MAX_RETRIES: ${PROVIDER_MAX_RETRIES:-1}
+      PROVIDER_TIMEOUT_SECONDS: ${PROVIDER_TIMEOUT_SECONDS:-35}
+      GEMINI_PROVIDER_TIMEOUT_SECONDS: ${GEMINI_PROVIDER_TIMEOUT_SECONDS:-35}
+      GROQ_PROVIDER_TIMEOUT_SECONDS: ${GROQ_PROVIDER_TIMEOUT_SECONDS:-35}
+      REQUEST_DEADLINE_SECONDS: ${REQUEST_DEADLINE_SECONDS:-90}
+      RETRY_BACKOFF_BASE_SECONDS: ${RETRY_BACKOFF_BASE_SECONDS:-0.15}
+      RETRY_BACKOFF_MAX_SECONDS: ${RETRY_BACKOFF_MAX_SECONDS:-2}
+      CIRCUIT_BREAKER_FAILURE_THRESHOLD: ${CIRCUIT_BREAKER_FAILURE_THRESHOLD:-3}
+      CIRCUIT_BREAKER_COOLDOWN_SECONDS: ${CIRCUIT_BREAKER_COOLDOWN_SECONDS:-30}
+      CIRCUIT_BREAKER_HALF_OPEN_PROBES: ${CIRCUIT_BREAKER_HALF_OPEN_PROBES:-1}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -80,10 +97,24 @@ services:
       context: .
       dockerfile: services/control_plane/Dockerfile
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato_dev_only}@postgres:5432/${POSTGRES_DB:-tomato}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       ADMIN_API_KEY: ${ADMIN_API_KEY:-}
       API_KEY_PEPPER: ${API_KEY_PEPPER:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
+      PROVIDER_MAX_RETRIES: ${PROVIDER_MAX_RETRIES:-1}
+      PROVIDER_TIMEOUT_SECONDS: ${PROVIDER_TIMEOUT_SECONDS:-35}
+      REQUEST_DEADLINE_SECONDS: ${REQUEST_DEADLINE_SECONDS:-90}
+      RETRY_BACKOFF_BASE_SECONDS: ${RETRY_BACKOFF_BASE_SECONDS:-0.15}
+      RETRY_BACKOFF_MAX_SECONDS: ${RETRY_BACKOFF_MAX_SECONDS:-2}
+      CIRCUIT_BREAKER_FAILURE_THRESHOLD: ${CIRCUIT_BREAKER_FAILURE_THRESHOLD:-3}
+      CIRCUIT_BREAKER_COOLDOWN_SECONDS: ${CIRCUIT_BREAKER_COOLDOWN_SECONDS:-30}
+      CIRCUIT_BREAKER_HALF_OPEN_PROBES: ${CIRCUIT_BREAKER_HALF_OPEN_PROBES:-1}
+      USD_TO_INR_RATE: ${USD_TO_INR_RATE:-84.0}
+      BUDGET_PERIOD: ${BUDGET_PERIOD:-monthly}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -93,6 +124,82 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  trace-worker:
+    build:
+      context: .
+      dockerfile: services/trace_worker/Dockerfile
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  eval-worker:
+    build:
+      context: .
+      dockerfile: services/eval_worker/Dockerfile
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato}
+      GATEWAY_INTERNAL_URL: http://gateway:8000
+      EVAL_RUNNER_API_KEY: ${EVAL_RUNNER_API_KEY:-}
+      USD_TO_INR_RATE: ${USD_TO_INR_RATE:-84.0}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_healthy
+    restart: unless-stopped
+
+  refund-agent:
+    build:
+      context: .
+      dockerfile: services/refund_agent/Dockerfile
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato}
+      GATEWAY_INTERNAL_URL: http://gateway:8000
+      TOMATO_AGENT_API_KEY: ${TOMATO_AGENT_API_KEY:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  mcp-server:
+    build:
+      context: .
+      dockerfile: services/mcp_server/Dockerfile
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      API_KEY_PEPPER: ${API_KEY_PEPPER:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/healthz')"]
       interval: 10s
       timeout: 3s
       retries: 10
@@ -114,7 +221,7 @@ services:
   nginx:
     image: nginx:1.27-alpine
     ports:
-      - "80:80"
+      - "127.0.0.1:80:80"
     volumes:
       - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:

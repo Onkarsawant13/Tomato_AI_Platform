@@ -1,0 +1,67 @@
+# Production overlay for Oracle Cloud Always Free ARM64 (VM.Standard.A1.Flex).
+# Usage:
+#   docker compose -f docker-compose.yml -f deploy/oracle/docker-compose.prod.yml up --build -d
+#
+# Security guarantees:
+# - PostgreSQL and Redis are NOT exposed on host ports.
+# - Caddy terminates TLS (Let's Encrypt) publicly on 80/443 and forwards to internal nginx:80.
+# - Evaluator chaos hooks remain OFF unless ENABLE_EVAL_HOOKS=true is explicitly set.
+
+services:
+  postgres:
+    ports: !reset []
+    mem_limit: 1g
+
+  redis:
+    ports: !reset []
+    mem_limit: 256m
+
+  gateway:
+    mem_limit: 1536m
+    environment:
+      ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
+      DEFAULT_MAX_OUTPUT_TOKENS: ${DEFAULT_MAX_OUTPUT_TOKENS:-512}
+      MAX_OUTPUT_TOKENS_CAP: ${MAX_OUTPUT_TOKENS_CAP:-2048}
+
+  control-plane:
+    mem_limit: 256m
+
+  trace-worker:
+    mem_limit: 256m
+
+  eval-worker:
+    mem_limit: 256m
+
+  refund-agent:
+    mem_limit: 384m
+
+  mcp-server:
+    mem_limit: 256m
+
+  dashboard:
+    mem_limit: 64m
+
+  nginx:
+    ports: !reset []
+    mem_limit: 128m
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?Set PUBLIC_DOMAIN to your domain pointing at this VM}
+    volumes:
+      - ./deploy/oracle/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      nginx:
+        condition: service_healthy
+    mem_limit: 128m
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

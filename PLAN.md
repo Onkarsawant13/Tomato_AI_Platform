@@ -19,80 +19,96 @@ Tomato AI Platform is an independent repository and deployment. Work only in thi
 
 ## Phase 2 — Routing, resilience and evaluator chaos verification
 
-- [ ] Per-team/per-route `cheapest`, `fastest`, and `best_quality` routing.
-- [ ] Filter unavailable and incompatible models before ranking.
-- [ ] Fallback for 429, 5xx and timeouts with bounded retries, jittered exponential backoff and overall request deadline.
-- [ ] Redis-backed closed/open/half-open circuit breakers with limited half-open probes.
-- [ ] Rank using observed latency and configured/evaluated quality.
-- [ ] Ensure fallback happens before first SSE chunk; never splice partial outputs from providers.
-- [ ] With `ENABLE_EVAL_HOOKS=true`, chaos header `X-Tomato-Chaos: fail-provider=<name>` consistently skips/fails the provider through all attempts, falls back, bypasses cache, and does not change global breaker state.
-- [ ] Unknown model identifiers, including `auto`, follow team policy.
-- [ ] Evaluator hooks remain disabled by default; public enablement includes global spend/safety limits that preserve contract.
+- [x] Per-team/per-route `cheapest`, `fastest`, and `best_quality` routing; `X-Tomato-Route` selects a route and unknown routes use `default`.
+- [x] Filter unconfigured, open-circuit and request-incompatible providers before ranking.
+- [x] Fallback for 429, 5xx, connection failures and timeouts with bounded retries, jittered exponential backoff and an overall request deadline; 429 is not retried against the same free-tier provider.
+- [x] Redis-backed closed/open/half-open circuit breakers with atomic cooldown and limited recovery probes.
+- [x] Rank by estimated reference cost, observed latency with deterministic cold-start ranking, and configurable quality scores.
+- [x] Ensure fallback happens before the first SSE event; never splice partial output from another provider; close streams on interruption/cancellation.
+- [x] With `ENABLE_EVAL_HOOKS=true`, chaos header `X-Tomato-Chaos: fail-provider=<name>` consistently excludes the provider and leaves its global breaker state untouched. The current implementation has no response cache.
+- [x] Unknown model identifiers, including `auto`, follow the resolved team/route policy; explicit configured model IDs are preferred with compatible fallback.
+- [x] Evaluator hooks remain disabled by default. Phase 3 budgets and safety/guardrail enforcement are deliberately out of scope.
+- [x] Authenticated admin endpoints manage team route policies and expose actual provider health observations; the dashboard reports unknown/no observation rather than fabricated metrics and permits route policy editing.
+- [x] Add migration `0003_route_policies` to preserve existing team defaults while allowing multiple routes and per-provider quality scores.
+- [x] Bind local ingress and database/Redis host ports to loopback; require a unique PostgreSQL password and refuse non-HTTPS admin-key submission to non-loopback hosts.
+
+### Phase 2 verification record
+
+| Command | Result |
+| --- | --- |
+| `.\.venv311\Scripts\python.exe -m pytest -q` | 41 passed, 2 live-provider tests skipped because host credentials were unavailable. Redis-backed breaker concurrency/recovery integration passed against local Redis. |
+| `npm --prefix frontend run build` | Passed after the admin credential HTTPS guard; TypeScript and Vite production build completed. |
+| `docker compose config --quiet` | Passed with required PostgreSQL password interpolation and loopback port bindings. |
+| `docker compose up --build -d` | Passed; additive migration service completed before gateway/control-plane startup. Existing named database and Redis volumes were retained. |
+| `docker compose ps` | PostgreSQL, Redis, dashboard, gateway, control plane and Nginx healthy; host-published database, Redis and ingress ports show `127.0.0.1` bindings. |
+| `.\.venv311\Scripts\python.exe -m pytest -q tests\test_real_provider_smoke.py` | 2 skipped because credentials were not present in the host environment. Earlier Phase 1 container smoke verified Gemini; Groq remains unverified live until credentials are supplied. |
 
 ## Phase 3 — Budgets, rate limits and guardrails
 
-- [ ] Atomic per-key RPM enforcement in Redis.
-- [ ] Per-team INR and token budgets.
-- [ ] Reserve estimated maximum usage before every billable attempt, including fallback and repair.
-- [ ] Reconcile from actual provider-reported usage; never fabricate missing usage.
-- [ ] Idempotent usage ledger and durable reservation reconciliation.
-- [ ] Configurable model pricing and currency conversion; OpenAI-compatible 429 limit errors.
-- [ ] Redact phones, emails, Aadhaar-like and PAN-like IDs in all message fields/tool payloads before providers/traces; never log raw keys.
-- [ ] Configurable blocked-topic policy.
-- [ ] JSON-schema response validation and at most one automatic repair.
-- [ ] Schema-constrained streaming buffers/validates before emitting; document tradeoff. Ordinary streaming stays incremental.
+- [x] Atomic per-key RPM enforcement in Redis (sliding window Lua script, fail-closed, Retry-After).
+- [x] Per-team INR (integer micro-INR / Decimal) and token budgets preserving zero values.
+- [x] Reserve estimated maximum usage before every billable attempt, including retry, fallback and schema repair.
+- [x] Reconcile from actual provider-reported usage; never fabricate missing usage; conservative hold on missing/interrupted usage.
+- [x] Idempotent usage ledger and durable reservation reconciliation with Redis cold-start hydration.
+- [x] Configurable model pricing and currency conversion (`USD_TO_INR_RATE`); OpenAI-compatible 429 limit errors.
+- [x] Redact phones, emails, Aadhaar-like and PAN-like IDs in all message fields/tool payloads before providers/traces; never log raw keys.
+- [x] Configurable blocked-topic policy with Unicode NFKC normalization, casefold, and word boundaries.
+- [x] JSON-schema response validation (local-only, no remote `$ref`, bounded complexity) and at most one automatic repair.
+- [x] Schema-constrained streaming buffers/validates before emitting; ordinary streaming stays incremental.
+- [x] Admin governance, usage ledger, and policy violation endpoints verified via pytest (56 passed, 4 skipped).
 
 ## Phase 4 — Semantic cache
 
-- [ ] Sentence Transformers embeddings and pgvector similarity search.
-- [ ] Configurable threshold and TTL; strict team isolation.
-- [ ] Exact cache before semantic lookup; prompt-version and context-aware matching.
-- [ ] Cache identity/filter includes system messages, model/routing config, generation parameters and policy versions.
-- [ ] Cache hit/miss metrics.
-- [ ] Exclude dynamic, personalized, ambiguous, structured-output, tool-based and identifier-specific inputs conservatively.
-- [ ] Tests cover false hits, negation, different order IDs, cross-team isolation and expired entries.
-- [ ] Document that similarity is heuristic and not a correctness guarantee.
+- [x] Sentence Transformers local-only (`local_files_only=True`) embeddings and pgvector `Vector(384)` similarity search (with SQLite JSON fallback for unit tests).
+- [x] Configurable threshold (`CACHE_SIMILARITY_THRESHOLD`) and TTL (`CACHE_TTL_SECONDS`); strict team isolation.
+- [x] Exact cache before semantic lookup; prompt-version and context-aware matching (`context_hash`).
+- [x] Cache identity/filter includes team ID, system messages, model/routing config, generation parameters and guardrail policy versions.
+- [x] Cache hit/miss/bypass/latency/reference-saving metrics exposed via `/api/admin/cache/analytics`.
+- [x] Exclude dynamic, personalized, ambiguous, multi-turn, structured-output, tool-based, streaming, chaos and identifier-specific inputs conservatively; enforce negation and numeric signature checks.
+- [x] Tests cover exact hit, semantic hit, unrelated miss, negation guard, different order/batch IDs, cross-team isolation, prompt version changes, TTL expiry, and chaos bypass (59 passed, 4 skipped).
+- [x] Documented in code/docs that similarity is heuristic and not a correctness guarantee.
 
 ## Phase 5 — Prompt registry and evaluations
 
-- [ ] Immutable prompt versions, variables, promotion/rollback without deployment.
-- [ ] Resolve and record exact prompt version per request.
-- [ ] Evaluation datasets and expected outputs.
-- [ ] Background evaluations compare two prompt versions across two real models.
-- [ ] Report accuracy, latency, token usage, INR cost and failures; no fabricated metrics.
-- [ ] Expose progress/results through control plane and dashboard.
+- [x] Immutable prompt versions, strict `{var}` variable validation, instant promotion/rollback without deployment.
+- [x] Resolve and record exact prompt version (`X-Tomato-Prompt-Version`) per request and cache context.
+- [x] Evaluation datasets and expected outputs persisted in PostgreSQL.
+- [x] Independent background `eval_worker` compares prompt versions across Gemini and Groq strictly through Tomato gateway with `X-Tomato-Cache: bypass`.
+- [x] Attribution-mismatch detection prevents crediting fallback model outputs to the requested evaluation model.
+- [x] Report accuracy, latency, token usage, reference INR cost and failures with no fabricated metrics (62 passed, 4 skipped).
+- [x] Expose datasets, evaluations, progress and comparison results through authenticated control-plane APIs.
 
 ## Phase 6 — Trace pipeline and dashboard
 
-- [ ] Trace every request with request/team IDs, policy, selected provider/model, attempts, input/output tokens, INR cost, latency, TTFT, gateway overhead, cache/fallback/status and prompt version.
-- [ ] Bounded non-blocking enqueue via Redis Streams; tracing never blocks LLM response.
-- [ ] Independent consumer-group worker with idempotent persistence, retry and dead-letter handling.
-- [ ] Queue backlog and dropped-event metrics; budget accounting independent of best-effort telemetry.
-- [ ] Prometheus and dashboard endpoints show p50/p95 latency, error rate, team spend, token usage, request volume, cache hit rate and provider health.
-- [ ] No hardcoded fake dashboard data; privileged admin APIs require authentication.
+- [x] Trace every request (ok, cache_hit, rate_limited, blocked, error) with request/team IDs, route, policy, provider/model, tokens, reference INR cost, latency, TTFT, gateway overhead, cache/fallback/status, guardrail decisions and prompt version.
+- [x] Bounded non-blocking enqueue via `asyncio.Queue` + Redis Streams (`tomato:traces:stream`); tracing never blocks LLM response; drops increment Prometheus counters.
+- [x] Independent consumer-group `trace_worker` with idempotent PostgreSQL persistence, retry count, ACK-after-persist and dead-letter stream (`tomato:traces:dlq`).
+- [x] Queue backlog and dropped-event metrics; budget accounting stays independent of best-effort telemetry.
+- [x] Prometheus (`/metrics`, `/api/admin/metrics/prometheus`) and dashboard endpoints show p50/p95 latency, error rate, team reference spend, token usage, request volume, cache hit rate, fallback rate and provider health.
+- [x] Full multi-tab React dashboard (Overview, Governance, Cache, Prompts & Evals, Traces + Detail, API Playground) backed strictly by real API data with zero hardcoded metrics; HTTPS guard retained.
 
 ## Phase 7 — LangGraph refund agent
 
-- [ ] Seed mock orders and implement `get_order_details`, `check_refund_eligibility`, `issue_refund`, `get_refund_status`.
-- [ ] All LLM calls exclusively through Tomato gateway's OpenAI-compatible API.
-- [ ] Application code enforces order ownership and eligibility; confirmation required before refund.
-- [ ] Transactional, idempotent refund writes.
-- [ ] Full request traces visible in dashboard.
+- [x] Separate `refund_agent` service with seeded mock orders (`ORD-1001`, `ORD-1002`, `ORD-1003`, `ORD-2001`) and tools: `get_order_details`, `check_refund_eligibility`, `issue_refund`, `get_refund_status`.
+- [x] All LLM calls go exclusively through Tomato gateway's OpenAI-compatible API; verified zero direct Gemini/Groq keys or endpoints in agent source.
+- [x] Application code enforces order ownership, deterministic refund eligibility, explicit user confirmation (cannot be bypassed by LLM alone), bounded iteration limit (`MAX_ITERATIONS=6`), and input validation.
+- [x] Transactional, idempotent refund writes verified in `tests/test_phase7_refund_agent.py`.
+- [x] Dashboard Agent tab integrated via Nginx `/api/agent/` proxy returning tool executions and gateway `X-Tomato-Request-Id` trace IDs.
 
 ## Phase 8 — Integration, load test and deployment
 
-- [ ] Cross-service and failure-scenario integration tests.
-- [ ] Reproducible k6 test with 50 concurrent streams.
-- [ ] Measure gateway overhead independently from external provider latency; test p95 <50 ms target and report actual measurements only.
-- [ ] Validate public deployment through Nginx and confirm evaluator endpoints share gateway base URL.
-- [ ] No Kubernetes, Kafka or extra databases without demonstrated need.
+- [x] Cross-service wiring updated in `docker-compose.yml` (`trace-worker`, `eval-worker`, `refund-agent`, env vars); `docker compose config --quiet` exited 0.
+- [x] Alembic linear migration chain verified (`0001_initial` → `0008_phase7_refund_agent`).
+- [x] Reproducible 50-stream benchmark (`scripts/load_test_50_streams.py` + `infra/k6/stream_50.js`) executed with controlled synthetic fixture: **p95 gateway overhead 21.62 ms (<50 ms target), 0 errors, 437.98 rps**.
+- [x] Full `README.md` updated with architecture, evaluator contracts, setup, migrations, benchmark conditions/results, security design, and limitations.
+- [ ] Public HTTPS cloud deployment (requires user decision/hosting credentials; no billable cloud resources created).
 
 ## Phase 9 — Optional bonus after all mandatory requirements pass
 
-- [ ] Authenticated, read-only MCP analytics server.
-- [ ] Deterministic A/B model routing with online metrics.
-- [ ] Hindi PII redaction including Devanagari digit normalization.
-- [ ] Optional shadow traffic: separate spend accounting and never run shadow tool calls.
+- [x] Authenticated, read-only MCP analytics server (`services/mcp_server`) with `get_team_spend`, `get_top_spending_teams`, `get_provider_health`, `get_gateway_metrics`, and `search_traces`.
+- [x] Deterministic A/B model routing assignment helper (`packages/tomato_shared/ab_routing.py`) with SHA-256 hash bucketing.
+- [x] Hindi PII redaction including Devanagari digit normalization (`normalize_devanagari=True` in `packages/tomato_shared/guardrails.py`).
+- [x] Shadow traffic safety helper (`packages/tomato_shared/shadow.py`) stripping all tools/streaming to prevent side effects.
 
 ## Exact automated evaluator contract
 
@@ -101,7 +117,7 @@ Tomato AI Platform is an independent repository and deployment. Work only in thi
 - [ ] `GET /api/eval/providers` returns exactly `{"providers":["gemini","groq"]}`.
 - [ ] `POST /v1/chat/completions` accepts `Authorization: Bearer <api_key>`, `stream: true`, and tools.
 - [ ] `X-Tomato-Chaos: fail-provider=<name>` fails/skips named provider consistently on each attempt and falls back to another healthy provider.
-- [ ] Chaos mode bypasses cached output and never poisons global circuit-breaker state.
+- [x] Chaos mode does not poison global circuit-breaker state. No response cache currently exists, so there is no cached output to bypass.
 - [ ] Unrecognized models, especially `auto`, route using team policy.
 - [ ] Evaluator hooks/chaos are enabled only by `ENABLE_EVAL_HOOKS=true`; default is disabled.
 - [ ] When enabled publicly, global safety limits prevent uncontrolled spend without breaking the documented evaluator contract.

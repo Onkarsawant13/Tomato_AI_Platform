@@ -12,7 +12,9 @@ dependencies = [
   "asyncpg>=0.29,<1",
   "fastapi>=0.115,<1",
   "httpx>=0.27,<1",
+  "jsonschema>=4.23,<5",
   "openai>=1.55,<3",
+  "pgvector>=0.3,<1",
   "pydantic-settings>=2.6,<3",
   "redis[hiredis]>=5,<6",
   "sqlalchemy[asyncio]>=2.0.36,<3",
@@ -22,6 +24,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["aiosqlite>=0.20,<1", "pytest>=8.3,<9", "pytest-asyncio>=0.24,<1", "respx>=0.21,<1"]
 embeddings = ["sentence-transformers>=3,<6"]
+agent = ["langgraph>=0.2,<2"]
 
 [tool.setuptools]
 packages = ["tomato_shared", "tomato_shared.providers", "gateway_app", "control_plane_app"]
