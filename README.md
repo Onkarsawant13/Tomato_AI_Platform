@@ -149,7 +149,7 @@ All numbers below were measured directly in this workspace — nothing is fabric
 
 | Check | Result |
 | --- | --- |
-| `.\.venv311\Scripts\python.exe -m pytest -q` (final after audit fixes) | **73 passed, 4 skipped** (2 live-provider smoke tests + 2 local Redis integration tests) |
+| `.\.venv311\Scripts\python.exe -m pytest -q` (final after production fixes) | **75 passed, 4 skipped** (2 live-provider smoke tests + 2 local Redis integration tests) |
 | CI deadline reliability loop (10 runs) | **10/10 passed** |
 | `npm --prefix frontend run build` | Passed (`tsc -b && vite build`, 29 modules, ~1.29 s) |
 | `docker compose config --quiet` | Exit code 0 (valid Compose config) |

@@ -153,6 +153,7 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato}
       GATEWAY_INTERNAL_URL: http://gateway:8000
+      API_KEY_PEPPER: ${API_KEY_PEPPER:-}
       EVAL_RUNNER_API_KEY: ${EVAL_RUNNER_API_KEY:-}
       USD_TO_INR_RATE: ${USD_TO_INR_RATE:-84.0}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}

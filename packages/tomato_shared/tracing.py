@@ -166,3 +166,80 @@ def format_prometheus_metrics(metrics: dict[str, int | float]) -> str:
         lines.append(f"# TYPE {safe} gauge")
         lines.append(f"{safe} {value}")
     return "\n".join(lines) + "\n"
+
+
+async def get_trace_stream_backlog(
+    redis: Redis,
+    *,
+    stream_key: str = TRACE_STREAM_KEY,
+    dlq_key: str = TRACE_DLQ_KEY,
+    group_name: str = TRACE_CONSUMER_GROUP,
+) -> dict[str, int]:
+    """Measure UNPROCESSED consumer-group backlog (lag + pending), NOT retained stream length."""
+    retained = 0
+    dlq_length = 0
+    lag = 0
+    pending = 0
+    try:
+        retained = int(await redis.xlen(stream_key))
+    except Exception:
+        retained = 0
+    try:
+        dlq_length = int(await redis.xlen(dlq_key))
+    except Exception:
+        dlq_length = 0
+
+    try:
+        groups = await redis.xinfo_groups(stream_key)
+    except Exception:
+        # Stream or consumer group does not exist yet: every retained entry is unprocessed.
+        return {
+            "backlog": retained,
+            "lag": retained,
+            "pending": 0,
+            "retained": retained,
+            "dlq_length": dlq_length,
+        }
+
+    group_info = None
+    for entry in groups:
+        name = entry.get("name")
+        if isinstance(name, bytes):
+            name = name.decode("utf-8", errors="replace")
+        if name == group_name:
+            group_info = entry
+            break
+
+    if group_info is None:
+        return {
+            "backlog": retained,
+            "lag": retained,
+            "pending": 0,
+            "retained": retained,
+            "dlq_length": dlq_length,
+        }
+
+    pending = max(0, int(group_info.get("pending") or 0))
+    raw_lag = group_info.get("lag")
+    if raw_lag is not None:
+        lag = max(0, int(raw_lag))
+    else:
+        last_id = group_info.get("last-delivered-id")
+        if isinstance(last_id, bytes):
+            last_id = last_id.decode("utf-8", errors="replace")
+        if not last_id or last_id == "0-0":
+            lag = retained
+        else:
+            try:
+                unread = await redis.xrange(stream_key, min=f"({last_id}", max="+")
+                lag = len(unread)
+            except Exception:
+                lag = 0
+
+    return {
+        "backlog": lag + pending,
+        "lag": lag,
+        "pending": pending,
+        "retained": retained,
+        "dlq_length": dlq_length,
+    }

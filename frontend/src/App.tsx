@@ -88,6 +88,9 @@ type OverviewMetrics = {
   total_input_tokens: number;
   total_output_tokens: number;
   trace_stream_backlog: number;
+  trace_stream_lag?: number;
+  trace_stream_pending?: number;
+  trace_stream_retained?: number;
   trace_dlq_length: number;
   cache: CacheAnalytics;
   spend_by_team: Array<{
@@ -257,6 +260,9 @@ export default function App() {
   const [adminError, setAdminError] = useState("");
   const [notice, setNotice] = useState("");
   const [loadingCore, setLoadingCore] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState<string>("");
+  const [policyDirty, setPolicyDirty] = useState(false);
+  const [govDirty, setGovDirty] = useState(false);
 
   const [teams, setTeams] = useState<Team[]>([]);
   const [teamId, setTeamId] = useState("");
@@ -385,6 +391,7 @@ export default function App() {
       setCacheData(cacheRes);
       setTraces(traceRes.traces);
       setAdminError("");
+      setLastUpdated(new Date().toLocaleTimeString());
       if ((!teamId || !teamRes.teams.some((t) => t.id === teamId)) && teamRes.teams.length > 0) {
         setTeamId(teamRes.teams[0].id);
       }
@@ -409,18 +416,22 @@ export default function App() {
         adminFetch<{ evaluations: EvalSummary[] }>(`/api/admin/teams/${teamId}/evaluations`, adminKey),
       ]);
       setPolicies(polRes.policies);
-      const selectedPol = polRes.policies.find((p) => p.route === route);
-      if (selectedPol) {
-        setStrategy(selectedPol.strategy);
-        setGeminiQuality(String(selectedPol.quality_scores.gemini ?? 0.5));
-        setGroqQuality(String(selectedPol.quality_scores.groq ?? 0.5));
+      if (!policyDirty) {
+        const selectedPol = polRes.policies.find((p) => p.route === route);
+        if (selectedPol) {
+          setStrategy(selectedPol.strategy);
+          setGeminiQuality(String(selectedPol.quality_scores.gemini ?? 0.5));
+          setGroqQuality(String(selectedPol.quality_scores.groq ?? 0.5));
+        }
       }
       setGov(govRes);
       setApiKeys(keyRes.api_keys);
-      setRpmInput(govRes.rpm_limit === null ? "" : String(govRes.rpm_limit));
-      setBudgetInrInput(govRes.budget_inr ?? "");
-      setTokenBudgetInput(govRes.token_budget === null ? "" : String(govRes.token_budget));
-      setTopicsInput(govRes.blocked_topics.join(", "));
+      if (!govDirty) {
+        setRpmInput(govRes.rpm_limit === null ? "" : String(govRes.rpm_limit));
+        setBudgetInrInput(govRes.budget_inr ?? "");
+        setTokenBudgetInput(govRes.token_budget === null ? "" : String(govRes.token_budget));
+        setTopicsInput(govRes.blocked_topics.join(", "));
+      }
       setLedger(ledRes.entries);
       setViolations(vioRes.violations);
       setPrompts(prRes.prompts);
@@ -428,15 +439,30 @@ export default function App() {
       setDatasets(dsRes.datasets);
       if (!evalDatasetId && dsRes.datasets.length > 0) setEvalDatasetId(dsRes.datasets[0].id);
       setEvals(evRes.evaluations);
+      setLastUpdated(new Date().toLocaleTimeString());
     } catch (err) {
       setAdminError(err instanceof Error ? err.message : "Failed to load team details");
     }
-  }, [adminKey, teamId, route, evalDatasetId, evalPromptSlug]);
+  }, [adminKey, teamId, route, evalDatasetId, evalPromptSlug, policyDirty, govDirty]);
 
+  // Reset dirty flags when switching teams or routes.
+  useEffect(() => {
+    setGovDirty(false);
+    setPolicyDirty(false);
+  }, [teamId]);
+
+  useEffect(() => {
+    setPolicyDirty(false);
+  }, [route]);
+
+  // Auto-refresh core metrics/health/traces every 8s (pauses when tab is backgrounded).
   useEffect(() => {
     if (!adminKey) return;
     void refreshCore();
-    const timer = window.setInterval(() => void refreshCore(), 8000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void refreshCore();
+    }, 8000);
     return () => window.clearInterval(timer);
   }, [adminKey, refreshCore]);
 
@@ -444,6 +470,19 @@ export default function App() {
     if (!adminKey || !teamId) return;
     void refreshTeamDetails();
   }, [adminKey, teamId, refreshTeamDetails]);
+
+  // Auto-refresh team details faster (4s) while an evaluation job is queued/running;
+  // never overwrites dirty form inputs.
+  useEffect(() => {
+    if (!adminKey || !teamId) return;
+    const hasActiveEval = evals.some((ev) => ev.status === "queued" || ev.status === "running");
+    const intervalMs = hasActiveEval ? 4000 : 12000;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void refreshTeamDetails();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [adminKey, teamId, evals, refreshTeamDetails]);
 
   const handleLogin = (e: FormEvent) => {
     e.preventDefault();
@@ -541,6 +580,7 @@ export default function App() {
           quality_scores: { gemini: Number(geminiQuality), groq: Number(groqQuality) },
         }),
       });
+      setPolicyDirty(false);
       await refreshTeamDetails();
       flashNotice(`Saved routing policy "${route}" (${strategy}).`);
     } catch (err) {
@@ -565,6 +605,7 @@ export default function App() {
           blocked_topics: topics,
         }),
       });
+      setGovDirty(false);
       await refreshTeamDetails();
       await refreshCore();
       flashNotice("Saved RPM, budgets, and blocked-topic policy.");
@@ -826,7 +867,8 @@ export default function App() {
               </span>
             )}
           </div>
-          <div className="row" style={{ flex: "none" }}>
+          <div className="row" style={{ flex: "none", alignItems: "center" }}>
+            {lastUpdated && <span className="note" style={{ margin: 0 }}>Updated {lastUpdated}</span>}
             <button type="button" onClick={() => setShowCreateTeam((v) => !v)}>
               {showCreateTeam ? "Close form" : "+ New team"}
             </button>
@@ -872,7 +914,13 @@ export default function App() {
             <div className="kpi"><span>Error Rate</span><strong>{fmtPct(overview?.error_rate)}</strong></div>
             <div className="kpi"><span>Cache Hit Rate</span><strong>{fmtPct(overview?.cache.hit_rate)}</strong></div>
             <div className="kpi"><span>Fallback Rate</span><strong>{fmtPct(overview?.fallback_rate)}</strong></div>
-            <div className="kpi"><span>Trace Backlog</span><strong>{overview?.trace_stream_backlog ?? 0}</strong></div>
+            <div className="kpi" title={`Unprocessed lag: ${overview?.trace_stream_lag ?? 0}, Pending ACK: ${overview?.trace_stream_pending ?? 0}, Retained stream entries: ${overview?.trace_stream_retained ?? 0}`}>
+              <span>Trace Backlog</span>
+              <strong>{overview?.trace_stream_backlog ?? 0}</strong>
+              {typeof overview?.trace_stream_retained === "number" && (
+                <small className="note" style={{ margin: 0 }}>{overview.trace_stream_retained} retained</small>
+              )}
+            </div>
             <div className="kpi"><span>Trace DLQ</span><strong>{overview?.trace_dlq_length ?? 0}</strong></div>
           </div>
 
@@ -957,32 +1005,38 @@ export default function App() {
           </section>
 
           <form className="card form-stack" onSubmit={(e) => void handleSavePolicy(e)}>
-            <h2>Routing Policy</h2>
+            <div className="row-between">
+              <h2 style={{ margin: 0 }}>Routing Policy</h2>
+              {policyDirty && <span className="badge half_open">Unsaved edits</span>}
+            </div>
             <label>Route name<input value={route} onChange={(e) => setRoute(e.target.value)} required /></label>
             <label>Strategy
-              <select value={strategy} onChange={(e) => setStrategy(e.target.value as Strategy)}>
+              <select value={strategy} onChange={(e) => { setStrategy(e.target.value as Strategy); setPolicyDirty(true); }}>
                 <option value="cheapest">cheapest (reference estimate)</option>
                 <option value="fastest">fastest (observed latency)</option>
                 <option value="best_quality">best_quality (configured score)</option>
               </select>
             </label>
             <div className="row">
-              <label>Gemini quality (0–1)<input type="number" min="0" max="1" step="0.01" value={geminiQuality} onChange={(e) => setGeminiQuality(e.target.value)} /></label>
-              <label>Groq quality (0–1)<input type="number" min="0" max="1" step="0.01" value={groqQuality} onChange={(e) => setGroqQuality(e.target.value)} /></label>
+              <label>Gemini quality (0–1)<input type="number" min="0" max="1" step="0.01" value={geminiQuality} onChange={(e) => { setGeminiQuality(e.target.value); setPolicyDirty(true); }} /></label>
+              <label>Groq quality (0–1)<input type="number" min="0" max="1" step="0.01" value={groqQuality} onChange={(e) => { setGroqQuality(e.target.value); setPolicyDirty(true); }} /></label>
             </div>
             <button type="submit" disabled={savingPolicy || !teamId}>{savingPolicy ? "Saving…" : "Save route policy"}</button>
             <p className="note">Active routes: {policies.map((p) => `${p.route} (${p.strategy})`).join(", ") || "none"}</p>
           </form>
 
           <form className="card form-stack" onSubmit={(e) => void handleSaveGovernance(e)}>
-            <h2>Rate Limits, Budgets &amp; Blocked Topics</h2>
+            <div className="row-between">
+              <h2 style={{ margin: 0 }}>Rate Limits, Budgets &amp; Blocked Topics</h2>
+              {govDirty && <span className="badge half_open">Unsaved edits</span>}
+            </div>
             <div className="row">
-              <label>RPM limit<input type="number" min="0" value={rpmInput} onChange={(e) => setRpmInput(e.target.value)} placeholder="unlimited" /></label>
-              <label>INR budget<input type="number" min="0" step="0.000001" value={budgetInrInput} onChange={(e) => setBudgetInrInput(e.target.value)} placeholder="unlimited" /></label>
-              <label>Token budget<input type="number" min="0" value={tokenBudgetInput} onChange={(e) => setTokenBudgetInput(e.target.value)} placeholder="unlimited" /></label>
+              <label>RPM limit<input type="number" min="0" value={rpmInput} onChange={(e) => { setRpmInput(e.target.value); setGovDirty(true); }} placeholder="unlimited" /></label>
+              <label>INR budget<input type="number" min="0" step="0.000001" value={budgetInrInput} onChange={(e) => { setBudgetInrInput(e.target.value); setGovDirty(true); }} placeholder="unlimited" /></label>
+              <label>Token budget<input type="number" min="0" value={tokenBudgetInput} onChange={(e) => { setTokenBudgetInput(e.target.value); setGovDirty(true); }} placeholder="unlimited" /></label>
             </div>
             <label>Blocked topics (comma separated)
-              <input value={topicsInput} onChange={(e) => setTopicsInput(e.target.value)} placeholder="e.g. medical advice, insider trading" />
+              <input value={topicsInput} onChange={(e) => { setTopicsInput(e.target.value); setGovDirty(true); }} placeholder="e.g. medical advice, insider trading" />
             </label>
             <button type="submit" disabled={savingGov || !teamId}>{savingGov ? "Saving…" : "Save governance policy"}</button>
             {gov && (
@@ -1105,7 +1159,7 @@ export default function App() {
 
           <form className="card form-stack" onSubmit={(e) => void handleRunEvaluation(e)}>
             <h2>Launch Evaluation Job</h2>
-            <p className="note">Runs through the Tomato gateway with cache bypass (`eval-worker`). Ensure `EVAL_RUNNER_API_KEY` belongs to this team.</p>
+            <p className="note">Runs through the Tomato gateway with cache bypass using an ephemeral API key strictly scoped to the active team (revoked automatically when complete).</p>
             <div className="row">
               <label>Dataset
                 <select value={evalDatasetId} onChange={(e) => setEvalDatasetId(e.target.value)}>

@@ -37,7 +37,13 @@ from tomato_shared.schemas import (
 from tomato_shared.security import create_api_key
 from tomato_shared.semantic_cache import get_cache_analytics
 from tomato_shared.settings import get_settings
-from tomato_shared.tracing import TRACE_DLQ_KEY, TRACE_STREAM_KEY, compute_percentile, format_prometheus_metrics
+from tomato_shared.tracing import (
+    TRACE_DLQ_KEY,
+    TRACE_STREAM_KEY,
+    compute_percentile,
+    format_prometheus_metrics,
+    get_trace_stream_backlog,
+)
 
 router = APIRouter()
 ACTIVE_PROVIDERS = ("gemini", "groq")
@@ -768,13 +774,21 @@ async def metrics_overview(
         ledger_stmt = ledger_stmt.where(UsageLedger.team_id == team_id)
     spend_rows = (await session.execute(ledger_stmt)).all()
 
-    backlog = 0
-    dlq_len = 0
+    backlog_info = {
+        "backlog": 0,
+        "lag": 0,
+        "pending": 0,
+        "retained": 0,
+        "dlq_length": 0,
+    }
     resilience = getattr(request.app.state, "resilience", None)
     if resilience is not None and hasattr(resilience, "redis"):
         try:
-            backlog = int(await resilience.redis.xlen(TRACE_STREAM_KEY))
-            dlq_len = int(await resilience.redis.xlen(TRACE_DLQ_KEY))
+            backlog_info = await get_trace_stream_backlog(
+                resilience.redis,
+                stream_key=TRACE_STREAM_KEY,
+                dlq_key=TRACE_DLQ_KEY,
+            )
         except Exception:
             pass
 
@@ -802,8 +816,11 @@ async def metrics_overview(
             }
             for r in spend_rows
         ],
-        "trace_stream_backlog": backlog,
-        "trace_dlq_length": dlq_len,
+        "trace_stream_backlog": backlog_info["backlog"],
+        "trace_stream_lag": backlog_info["lag"],
+        "trace_stream_pending": backlog_info["pending"],
+        "trace_stream_retained": backlog_info["retained"],
+        "trace_dlq_length": backlog_info["dlq_length"],
     }
 
 
