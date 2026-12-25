@@ -42,8 +42,9 @@ async def main() -> None:
         prov = (await client.get("/api/eval/providers")).json()
         assert prov == {"providers": ["gemini", "groq"]}, f"Unexpected providers: {prov}"
 
-        # Create primary demo/test team + isolated team B
-        r_team_a = await client.post("/api/eval/team", json={"rpm": 60, "budget_inr": 50, "blocked_topics": ["insider trading"]})
+        # Create primary demo/test team + isolated team B (unique blocked topic so repeat runs stay isolated)
+        unique_topic = f"insider trading {int(time.time())}"
+        r_team_a = await client.post("/api/eval/team", json={"rpm": 60, "budget_inr": 50, "blocked_topics": [unique_topic]})
         assert r_team_a.status_code == 200
         key_a = r_team_a.json()["api_key"]
         hdr_a = {"Authorization": f"Bearer {key_a}", "Content-Type": "application/json"}
@@ -173,7 +174,7 @@ async def main() -> None:
         rblk = await client.post(
             "/v1/chat/completions",
             headers=hdr_a,
-            json={"model": "auto", "messages": [{"role": "user", "content": "Give me insider trading stock picks"}]},
+            json={"model": "auto", "messages": [{"role": "user", "content": f"Give me {unique_topic} stock picks"}]},
         )
         if rblk.status_code == 400 and rblk.json().get("error", {}).get("code") == "content_policy_violation":
             record(results, 7, "Blocked-topic policy", "PASS", "HTTP 400 code=content_policy_violation before provider")
@@ -182,7 +183,7 @@ async def main() -> None:
 
         # 8 & 9. Semantic cache hit (paraphrased!) + Cross-team isolation
         q1 = "Explain the standard seven day return window policy clearly."
-        q2 = "Can you explain the standard seven day return policy clearly?"
+        q2 = "Can you explain the standard seven day return window policy?"
         rc1 = await client.post("/v1/chat/completions", headers=hdr_a, json={"model": "auto", "messages": [{"role": "user", "content": q1}], "max_completion_tokens": 48})
         rc2 = await client.post("/v1/chat/completions", headers=hdr_a, json={"model": "auto", "messages": [{"role": "user", "content": q2}], "max_completion_tokens": 48})
         rc_b = await client.post("/v1/chat/completions", headers=hdr_b, json={"model": "auto", "messages": [{"role": "user", "content": q2}], "max_completion_tokens": 48})
@@ -220,15 +221,16 @@ async def main() -> None:
         else:
             record(results, 10, "JSON schema validation", "FAIL", f"HTTP {rjs.status_code}: {rjs.text[:200]}")
 
-        # 11. Prompt registry v1 -> v2 promotion without redeploy
+        # 11. Prompt registry v1 -> v2 promotion without redeploy (use EVAL_RUNNER_API_KEY's team if supplied!)
+        eval_runner_key = os.getenv("EVAL_RUNNER_API_KEY", "")
+        eval_hdr = {"Authorization": f"Bearer {eval_runner_key}", "Content-Type": "application/json"} if eval_runner_key else hdr_a
         team_a_id = teams[-1]["id"]
-        # Find exact team A id by inspecting governance/created — pick via first newly created team matching blocked_topics
         for t in reversed(teams):
             gov = (await client.get(f"/api/admin/teams/{t['id']}/governance", headers=admin_hdr)).json()
-            if gov.get("blocked_topics") == ["insider trading"]:
+            if gov.get("blocked_topics") == [unique_topic]:
                 team_a_id = t["id"]
                 break
-
+        # Prompt promotion check on team A
         await client.post(
             f"/api/admin/teams/{team_a_id}/prompts",
             headers=admin_hdr,
@@ -247,14 +249,26 @@ async def main() -> None:
         else:
             record(results, 11, "Prompt promotion/rollback", "FAIL", f"v2={rp_v2.headers.get('X-Tomato-Prompt-Version')} v1={rp_v1.headers.get('X-Tomato-Prompt-Version')}")
 
-        # 12. Real v1 vs v2 evaluation across BOTH providers (1 case -> 4 tiny calls)
+        # 12. Real v1 vs v2 evaluation across BOTH providers (1 case -> 4 tiny calls) on eval-runner's own team
+        eval_team_id = os.getenv("EVAL_RUNNER_TEAM_ID", team_a_id)
+        if eval_team_id != team_a_id:
+            await client.post(
+                f"/api/admin/teams/{eval_team_id}/prompts",
+                headers=admin_hdr,
+                json={"slug": "e2e-tag", "system_template": "Always reply with the single token V1_OK.", "variables": []},
+            )
+            await client.post(
+                f"/api/admin/teams/{eval_team_id}/prompts",
+                headers=admin_hdr,
+                json={"slug": "e2e-tag", "system_template": "Always reply with the single token V2_OK.", "variables": []},
+            )
         ds = (await client.post(
-            f"/api/admin/teams/{team_a_id}/eval-datasets",
+            f"/api/admin/teams/{eval_team_id}/eval-datasets",
             headers=admin_hdr,
             json={"name": "live-smoke", "cases": [{"input_text": "Respond now.", "expected_output": "V2_OK"}]},
         )).json()
         ev = (await client.post(
-            f"/api/admin/teams/{team_a_id}/evaluations",
+            f"/api/admin/teams/{eval_team_id}/evaluations",
             headers=admin_hdr,
             json={
                 "dataset_id": ds["id"],

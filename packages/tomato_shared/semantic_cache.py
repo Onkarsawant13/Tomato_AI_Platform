@@ -282,7 +282,10 @@ async def lookup_cache(
     best_sim = -1.0
 
     if dialect_name == "postgresql":
-        distance = SemanticCacheEntry.embedding.cosine_distance(query_vec)
+        from pgvector.sqlalchemy import Vector
+        from sqlalchemy import cast
+
+        distance = cast(SemanticCacheEntry.embedding, Vector(384)).cosine_distance(query_vec)
         stmt = (
             select(SemanticCacheEntry, distance.label("dist"))
             .where(

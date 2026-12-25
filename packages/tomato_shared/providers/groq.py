@@ -42,6 +42,21 @@ class GroqProvider(OpenAICompatibleProvider):
             raise ProviderError(self.name, "Groq supports only n=1", 400)
 
         payload = dict(request)
+        if isinstance(payload.get("messages"), list):
+            cleaned_messages = []
+            for msg in payload["messages"]:
+                if isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list):
+                    m = dict(msg)
+                    m["tool_calls"] = [
+                        {k: v for k, v in tc.items() if k not in {"extra_content", "thought_signature"}}
+                        if isinstance(tc, dict)
+                        else tc
+                        for tc in msg["tool_calls"]
+                    ]
+                    cleaned_messages.append(m)
+                else:
+                    cleaned_messages.append(msg)
+            payload["messages"] = cleaned_messages
         max_tokens = payload.pop("max_tokens", None)
         if "max_completion_tokens" not in payload and max_tokens is not None:
             payload["max_completion_tokens"] = max_tokens

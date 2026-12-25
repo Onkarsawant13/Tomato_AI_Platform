@@ -174,6 +174,20 @@ All numbers below were measured directly in this workspace — nothing is fabric
 - PII (`[PHONE]`, `[EMAIL]`, `[AADHAAR]`, `[PAN]`) is redacted before provider requests, traces, and logs. Raw secrets are never logged or committed.
 - Refund agent enforces ownership, eligibility, explicit confirmation, and transactional idempotency in deterministic application code — never relying on the LLM alone.
 
+## Scaling to 10x Traffic
+
+1. **Horizontal gateway scaling**: `gateway` is stateless; all hot-path coordination (RPM sliding window, budget reservations, circuit breakers, Streams queue) lives in Redis Lua scripts and PostgreSQL. Run multiple `gateway` replicas behind Nginx's dynamic DNS `upstream` (`resolve`) with zero code changes.
+2. **Database & pgvector**: Add an HNSW index (`CREATE INDEX ON semantic_cache USING hnsw (embedding vector_cosine_ops)`) once cache rows exceed ~100k, use PgBouncer transaction pooling, and partition `traces` / `usage_ledger` by `created_at` month.
+3. **Async worker pools**: Scale `trace-worker` horizontally inside the same Redis Streams consumer group (`tomato-trace-workers`) and tune batch size; run dedicated `eval-worker` replicas separated by priority queue.
+4. **Embedding offload**: For high cache-miss QPS, move `LocalSentenceTransformer` into a dedicated batched CPU/GPU embedding microservice behind an internal gRPC/HTTP endpoint so `gateway` pods stay tiny and fast.
+5. **Redis**: Enable Redis Cluster or managed Sentinel HA with AOF persistence for zero-downtime failover.
+
+## Documentation Index
+
+- [VERIFICATION.md](VERIFICATION.md) — Live end-to-end PASS/FAIL/BLOCKED matrix, observed metrics, and bugs fixed.
+- [DEMO.md](DEMO.md) — 5-minute hackathon judge demo walkthrough.
+- [deploy/oracle/DEPLOY_ORACLE.md](deploy/oracle/DEPLOY_ORACLE.md) — Oracle Cloud Always Free ARM64 deployment guide with Caddy HTTPS.
+
 ## Known Limitations & Free-Tier Constraints
 
 - Public cloud deployment has **not** been deployed in this environment (requires choosing a free host + TLS termination + runtime secrets). All Docker/Nginx assets are ready.

@@ -49,7 +49,17 @@ def _gemini_request(request: dict[str, Any]) -> dict[str, Any]:
                     args = json.loads(function.get("arguments") or "{}")
                 except json.JSONDecodeError as exc:
                     raise ProviderError("gemini", "Tool call arguments must be valid JSON", 400) from exc
-                parts.append({"functionCall": {"name": name, "args": args}})
+                call_payload: dict[str, Any] = {"name": name, "args": args}
+                if tool_call.get("id"):
+                    call_payload["id"] = tool_call["id"]
+                part_obj: dict[str, Any] = {"functionCall": call_payload}
+                thought_sig = (
+                    (tool_call.get("extra_content") or {}).get("google", {}).get("thought_signature")
+                    or tool_call.get("thought_signature")
+                    or "skip_thought_signature_validator"
+                )
+                part_obj["thoughtSignature"] = thought_sig
+                parts.append(part_obj)
         text = _text_content(message.get("content"))
         if text:
             parts.append({"text": text})
@@ -129,14 +139,17 @@ def _completion(response: dict[str, Any], model: str) -> dict[str, Any]:
             text_parts.append(part["text"])
         call = part.get("functionCall")
         if call:
-            tool_calls.append({
-                "id": f"call_{uuid.uuid4().hex}",
+            tc: dict[str, Any] = {
+                "id": call.get("id") or f"call_{uuid.uuid4().hex}",
                 "type": "function",
                 "function": {
                     "name": call["name"],
                     "arguments": json.dumps(call.get("args", {}), separators=(",", ":")),
                 },
-            })
+            }
+            if part.get("thoughtSignature"):
+                tc["extra_content"] = {"google": {"thought_signature": part["thoughtSignature"]}}
+            tool_calls.append(tc)
     message: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts) or None}
     if tool_calls:
         message["tool_calls"] = tool_calls
