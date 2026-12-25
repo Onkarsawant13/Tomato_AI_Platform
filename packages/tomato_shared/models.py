@@ -307,3 +307,42 @@ class EvaluationResult(Base):
     reference_cost_micro_inr: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class TraceRecord(Base):
+    __tablename__ = "traces"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    team_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("teams.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    route: Mapped[str] = mapped_column(String(120), default="default", nullable=False)
+    policy: Mapped[str] = mapped_column(String(32), default="cheapest", nullable=False)
+    requested_model: Mapped[str] = mapped_column(String(120), default="auto", nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    attempts: Mapped[list[dict]] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), default=list, nullable=False
+    )
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    fallback_used: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reference_cost_micro_inr: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    actual_billed_cost_micro_inr: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    total_latency_ms: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    ttft_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gateway_overhead_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cache_hit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    cache_match_type: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    guardrail_decisions: Mapped[dict] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql"), default=dict, nullable=False
+    )
+    prompt_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    status_code: Mapped[int] = mapped_column(Integer, default=200, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="ok", nullable=False, index=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)

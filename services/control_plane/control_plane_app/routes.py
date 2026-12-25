@@ -2,8 +2,9 @@ import hmac
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import PlainTextResponse
 from redis.exceptions import RedisError
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomato_shared.budgets import current_budget_period, inr_to_micro_inr, micro_inr_to_inr_str
@@ -19,6 +20,7 @@ from tomato_shared.models import (
     PromptVersion,
     RoutingPolicy,
     Team,
+    TraceRecord,
     UsageLedger,
 )
 from tomato_shared.prompts import PromptError, create_prompt_with_version, promote_prompt_version
@@ -34,6 +36,7 @@ from tomato_shared.schemas import (
 from tomato_shared.security import create_api_key
 from tomato_shared.semantic_cache import get_cache_analytics
 from tomato_shared.settings import get_settings
+from tomato_shared.tracing import TRACE_DLQ_KEY, TRACE_STREAM_KEY, compute_percentile, format_prometheus_metrics
 
 router = APIRouter()
 ACTIVE_PROVIDERS = ("gemini", "groq")
@@ -590,3 +593,187 @@ async def get_evaluation_detail(
             for r in results
         ],
     }
+
+
+@router.get("/api/admin/metrics/overview")
+async def metrics_overview(
+    request: Request,
+    team_id: uuid.UUID | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    stmt = select(TraceRecord)
+    if team_id is not None:
+        stmt = stmt.where(TraceRecord.team_id == team_id)
+    traces = (await session.scalars(stmt.order_by(desc(TraceRecord.created_at)).limit(1000))).all()
+    total = len(traces)
+    latencies = [t.total_latency_ms for t in traces if t.total_latency_ms is not None]
+    overheads = [t.gateway_overhead_ms for t in traces if t.gateway_overhead_ms is not None]
+    ttfts = [t.ttft_ms for t in traces if t.ttft_ms is not None]
+    errors = sum(1 for t in traces if t.status in {"error", "rate_limited", "blocked"} or t.status_code >= 400)
+    fallbacks = sum(1 for t in traces if t.fallback_used)
+
+    cache_data = await get_cache_analytics(session, team_id=team_id)
+
+    ledger_stmt = (
+        select(
+            UsageLedger.team_id,
+            Team.name,
+            func.coalesce(func.sum(UsageLedger.reference_cost_micro_inr), 0),
+            func.coalesce(func.sum(UsageLedger.input_tokens), 0),
+            func.coalesce(func.sum(UsageLedger.output_tokens), 0),
+        )
+        .join(Team, Team.id == UsageLedger.team_id)
+        .where(UsageLedger.usage_status == "reported")
+        .group_by(UsageLedger.team_id, Team.name)
+    )
+    if team_id is not None:
+        ledger_stmt = ledger_stmt.where(UsageLedger.team_id == team_id)
+    spend_rows = (await session.execute(ledger_stmt)).all()
+
+    backlog = 0
+    dlq_len = 0
+    resilience = getattr(request.app.state, "resilience", None)
+    if resilience is not None and hasattr(resilience, "redis"):
+        try:
+            backlog = int(await resilience.redis.xlen(TRACE_STREAM_KEY))
+            dlq_len = int(await resilience.redis.xlen(TRACE_DLQ_KEY))
+        except Exception:
+            pass
+
+    return {
+        "total_requests": total,
+        "error_count": errors,
+        "error_rate": (errors / total) if total > 0 else 0.0,
+        "p50_latency_ms": compute_percentile(latencies, 50),
+        "p95_latency_ms": compute_percentile(latencies, 95),
+        "avg_gateway_overhead_ms": (sum(overheads) / len(overheads)) if overheads else None,
+        "avg_ttft_ms": (sum(ttfts) / len(ttfts)) if ttfts else None,
+        "fallback_count": fallbacks,
+        "fallback_rate": (fallbacks / total) if total > 0 else 0.0,
+        "total_input_tokens": sum(int(r[3]) for r in spend_rows),
+        "total_output_tokens": sum(int(r[4]) for r in spend_rows),
+        "cache": cache_data,
+        "spend_by_team": [
+            {
+                "team_id": str(r[0]),
+                "team_name": r[1],
+                "reference_spend_inr": micro_inr_to_inr_str(int(r[2])),
+                "input_tokens": int(r[3]),
+                "output_tokens": int(r[4]),
+                "cost_basis": "reference",
+            }
+            for r in spend_rows
+        ],
+        "trace_stream_backlog": backlog,
+        "trace_dlq_length": dlq_len,
+    }
+
+
+@router.get("/api/admin/traces")
+async def list_traces(
+    team_id: uuid.UUID | None = Query(default=None),
+    status: str | None = Query(default=None),
+    provider: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, list[dict[str, object]]]:
+    _require_admin(authorization)
+    stmt = select(TraceRecord)
+    if team_id is not None:
+        stmt = stmt.where(TraceRecord.team_id == team_id)
+    if status:
+        stmt = stmt.where(TraceRecord.status == status)
+    if provider:
+        stmt = stmt.where(TraceRecord.provider == provider)
+    rows = (await session.scalars(stmt.order_by(desc(TraceRecord.created_at)).limit(limit))).all()
+    return {
+        "traces": [
+            {
+                "request_id": r.request_id,
+                "team_id": str(r.team_id) if r.team_id else None,
+                "route": r.route,
+                "policy": r.policy,
+                "requested_model": r.requested_model,
+                "provider": r.provider,
+                "model": r.model,
+                "fallback_used": r.fallback_used,
+                "retry_count": r.retry_count,
+                "input_tokens": r.input_tokens,
+                "output_tokens": r.output_tokens,
+                "total_tokens": r.total_tokens,
+                "reference_cost_inr": micro_inr_to_inr_str(r.reference_cost_micro_inr),
+                "total_latency_ms": r.total_latency_ms,
+                "ttft_ms": r.ttft_ms,
+                "gateway_overhead_ms": r.gateway_overhead_ms,
+                "cache_hit": r.cache_hit,
+                "cache_match_type": r.cache_match_type,
+                "prompt_version": r.prompt_version,
+                "status_code": r.status_code,
+                "status": r.status,
+                "error_code": r.error_code,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/api/admin/traces/{request_id}")
+async def get_trace_detail(
+    request_id: str,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    r = await session.scalar(select(TraceRecord).where(TraceRecord.request_id == request_id))
+    if r is None:
+        raise HTTPException(status_code=404, detail="Trace not found")
+    return {
+        "request_id": r.request_id,
+        "team_id": str(r.team_id) if r.team_id else None,
+        "route": r.route,
+        "policy": r.policy,
+        "requested_model": r.requested_model,
+        "provider": r.provider,
+        "model": r.model,
+        "attempts": r.attempts,
+        "retry_count": r.retry_count,
+        "fallback_used": r.fallback_used,
+        "input_tokens": r.input_tokens,
+        "output_tokens": r.output_tokens,
+        "total_tokens": r.total_tokens,
+        "reference_cost_inr": micro_inr_to_inr_str(r.reference_cost_micro_inr),
+        "actual_billed_cost_inr": micro_inr_to_inr_str(r.actual_billed_cost_micro_inr),
+        "total_latency_ms": r.total_latency_ms,
+        "ttft_ms": r.ttft_ms,
+        "gateway_overhead_ms": r.gateway_overhead_ms,
+        "cache_hit": r.cache_hit,
+        "cache_match_type": r.cache_match_type,
+        "guardrail_decisions": r.guardrail_decisions,
+        "prompt_version": r.prompt_version,
+        "status_code": r.status_code,
+        "status": r.status,
+        "error_code": r.error_code,
+        "error_message": r.error_message,
+        "created_at": r.created_at.isoformat() if r.created_at else None,
+    }
+
+
+@router.get("/api/admin/metrics/prometheus")
+async def control_plane_prometheus(
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> PlainTextResponse:
+    _require_admin(authorization)
+    total = int((await session.scalar(select(func.count(TraceRecord.id)))) or 0)
+    errors = int((await session.scalar(select(func.count(TraceRecord.id)).where(TraceRecord.status_code >= 400))) or 0)
+    fallbacks = int((await session.scalar(select(func.count(TraceRecord.id)).where(TraceRecord.fallback_used.is_(True)))) or 0)
+    data = {
+        "tomato_requests_total": total,
+        "tomato_errors_total": errors,
+        "tomato_fallbacks_total": fallbacks,
+    }
+    return PlainTextResponse(format_prometheus_metrics(data), media_type="text/plain; version=0.0.4")

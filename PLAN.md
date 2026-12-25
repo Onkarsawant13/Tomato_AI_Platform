@@ -80,12 +80,12 @@ Tomato AI Platform is an independent repository and deployment. Work only in thi
 
 ## Phase 6 — Trace pipeline and dashboard
 
-- [ ] Trace every request with request/team IDs, policy, selected provider/model, attempts, input/output tokens, INR cost, latency, TTFT, gateway overhead, cache/fallback/status and prompt version.
-- [ ] Bounded non-blocking enqueue via Redis Streams; tracing never blocks LLM response.
-- [ ] Independent consumer-group worker with idempotent persistence, retry and dead-letter handling.
-- [ ] Queue backlog and dropped-event metrics; budget accounting independent of best-effort telemetry.
-- [ ] Prometheus and dashboard endpoints show p50/p95 latency, error rate, team spend, token usage, request volume, cache hit rate and provider health.
-- [ ] No hardcoded fake dashboard data; privileged admin APIs require authentication.
+- [x] Trace every request (ok, cache_hit, rate_limited, blocked, error) with request/team IDs, route, policy, provider/model, tokens, reference INR cost, latency, TTFT, gateway overhead, cache/fallback/status, guardrail decisions and prompt version.
+- [x] Bounded non-blocking enqueue via `asyncio.Queue` + Redis Streams (`tomato:traces:stream`); tracing never blocks LLM response; drops increment Prometheus counters.
+- [x] Independent consumer-group `trace_worker` with idempotent PostgreSQL persistence, retry count, ACK-after-persist and dead-letter stream (`tomato:traces:dlq`).
+- [x] Queue backlog and dropped-event metrics; budget accounting stays independent of best-effort telemetry.
+- [x] Prometheus (`/metrics`, `/api/admin/metrics/prometheus`) and dashboard endpoints show p50/p95 latency, error rate, team reference spend, token usage, request volume, cache hit rate, fallback rate and provider health.
+- [x] Full multi-tab React dashboard (Overview, Governance, Cache, Prompts & Evals, Traces + Detail, API Playground) backed strictly by real API data with zero hardcoded metrics; HTTPS guard retained.
 
 ## Phase 7 — LangGraph refund agent
 

@@ -46,6 +46,12 @@ from tomato_shared.semantic_cache import (
 )
 from tomato_shared.settings import get_settings
 
+
+def _emit_trace(request: Request, event: dict[str, Any]) -> None:
+    publisher = getattr(request.app.state, "trace_publisher", None)
+    if publisher is not None:
+        publisher.enqueue(event)
+
 router = APIRouter()
 
 
@@ -741,12 +747,42 @@ async def chat_completions(
     x_tomato_prompt_vars: str | None = Header(default=None, alias="X-Tomato-Prompt-Vars"),
 ) -> Any:
     settings = get_settings()
+    req_started = time.perf_counter()
     request_id = f"req_{uuid.uuid4().hex}"
     api_key_id = getattr(request.state, "api_key_id", None)
     deadline = asyncio.get_running_loop().time() + getattr(
         settings, "request_deadline_seconds", 90.0
     )
     period = current_budget_period(mode=getattr(settings, "budget_period", "monthly"))
+    selected_route = x_tomato_route if x_tomato_route and len(x_tomato_route) <= 120 else "default"
+    trace_event: dict[str, Any] = {
+        "request_id": request_id,
+        "team_id": str(team.id),
+        "route": selected_route,
+        "policy": "cheapest",
+        "requested_model": body.model,
+        "provider": None,
+        "model": None,
+        "attempts": [],
+        "retry_count": 0,
+        "fallback_used": False,
+        "input_tokens": None,
+        "output_tokens": None,
+        "total_tokens": None,
+        "reference_cost_micro_inr": None,
+        "actual_billed_cost_micro_inr": None,
+        "total_latency_ms": 0.0,
+        "ttft_ms": None,
+        "gateway_overhead_ms": None,
+        "cache_hit": False,
+        "cache_match_type": None,
+        "guardrail_decisions": {},
+        "prompt_version": x_tomato_prompt_version,
+        "status_code": 500,
+        "status": "error",
+        "error_code": None,
+        "error_message": None,
+    }
 
     payload = body.provider_payload()
     resolved_prompt_ref: str | None = x_tomato_prompt_version
@@ -812,6 +848,14 @@ async def chat_completions(
                 violation_type="rpm_exceeded",
                 rule=f"rpm_limit={team.rpm_limit}",
             )
+            trace_event.update({
+                "status_code": 429,
+                "status": "rate_limited",
+                "error_code": "rate_limit_exceeded",
+                "total_latency_ms": (time.perf_counter() - req_started) * 1000.0,
+                "guardrail_decisions": {"rpm_blocked": True},
+            })
+            _emit_trace(request, trace_event)
             raise _error(
                 429,
                 "Rate limit exceeded for API key",
@@ -830,6 +874,14 @@ async def chat_completions(
             violation_type="blocked_topic",
             rule=matched_topic[:120],
         )
+        trace_event.update({
+            "status_code": 400,
+            "status": "blocked",
+            "error_code": "content_policy_violation",
+            "total_latency_ms": (time.perf_counter() - req_started) * 1000.0,
+            "guardrail_decisions": {"blocked_topic": matched_topic[:120]},
+        })
+        _emit_trace(request, trace_event)
         raise _error(
             400,
             "Request blocked by team content policy",
@@ -840,6 +892,7 @@ async def chat_completions(
     # 4. Guardrails: redact PII from message content and tool payloads before provider calls/traces.
     payload, redaction_stats = redact_chat_payload(payload)
     if redaction_stats.total > 0:
+        trace_event["guardrail_decisions"]["pii_redacted"] = redaction_stats.as_dict()
         await _record_violation(
             session,
             request_id=request_id,
@@ -933,6 +986,19 @@ async def chat_completions(
                 similarity_threshold=float(getattr(settings, "cache_similarity_threshold", 0.92)),
             )
             if cache_hit.hit and cache_hit.response is not None:
+                total_ms = (time.perf_counter() - req_started) * 1000.0
+                trace_event.update({
+                    "policy": strategy,
+                    "prompt_version": resolved_prompt_ref,
+                    "cache_hit": True,
+                    "cache_match_type": cache_hit.match_type,
+                    "status_code": 200,
+                    "status": "cache_hit",
+                    "total_latency_ms": total_ms,
+                    "gateway_overhead_ms": total_ms,
+                    "reference_cost_micro_inr": 0,
+                })
+                _emit_trace(request, trace_event)
                 return JSONResponse(
                     status_code=200,
                     content=cache_hit.response,
@@ -982,11 +1048,26 @@ async def chat_completions(
             )
         if body.stream:
             return await _stream_completion(
-                request, session, team, api_key_id, request_id, period, ordered, payload, settings, deadline
+                request,
+                session,
+                team,
+                api_key_id,
+                request_id,
+                period,
+                ordered,
+                payload,
+                settings,
+                deadline,
+                trace_event=trace_event,
+                req_started=req_started,
+                strategy=strategy,
+                prompt_version=resolved_prompt_ref,
             )
+        provider_started = time.perf_counter()
         completion, selected_provider = await _provider_completion(
             request, session, team, api_key_id, request_id, period, ordered, payload, settings, deadline
         )
+        provider_ms = (time.perf_counter() - provider_started) * 1000.0
         if schema_mode is not None:
             completion = await _validate_or_repair_completion(
                 request=request,
@@ -1003,15 +1084,15 @@ async def chat_completions(
                 mode=schema_mode,
                 schema=schema_obj,
             )
+        in_tok, out_tok, total_tok, _ = extract_reported_usage(completion)
+        in_p, out_p, _ = _provider_prices(registry, selected_provider.name)
+        fx = getattr(settings, "usd_to_inr_rate", Decimal("84.0"))
+        ref_micro = (
+            compute_reference_cost_micro_inr(in_tok, out_tok, in_p, out_p, fx)
+            if (in_tok is not None and out_tok is not None)
+            else None
+        )
         if eligible_for_cache and normalized_query is not None and context_hash and hasattr(session, "add"):
-            in_tok, out_tok, _, _ = extract_reported_usage(completion)
-            in_p, out_p, _ = _provider_prices(registry, selected_provider.name)
-            fx = getattr(settings, "usd_to_inr_rate", Decimal("84.0"))
-            saved_micro = (
-                compute_reference_cost_micro_inr(in_tok, out_tok, in_p, out_p, fx)
-                if (in_tok is not None and out_tok is not None)
-                else None
-            )
             await store_cache_entry(
                 session,
                 embedder,
@@ -1022,17 +1103,47 @@ async def chat_completions(
                 provider=selected_provider.name,
                 model=selected_provider.model,
                 prompt_version=resolved_prompt_ref,
-                reference_cost_micro_inr=saved_micro,
+                reference_cost_micro_inr=ref_micro,
                 ttl_seconds=int(getattr(settings, "cache_ttl_seconds", 3600)),
             )
+        total_ms = (time.perf_counter() - req_started) * 1000.0
+        served_model = completion.get("model") or selected_provider.model
+        trace_event.update({
+            "policy": strategy,
+            "prompt_version": resolved_prompt_ref,
+            "provider": selected_provider.name,
+            "model": served_model,
+            "fallback_used": ordered[0].name != selected_provider.name,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": total_tok,
+            "reference_cost_micro_inr": ref_micro,
+            "total_latency_ms": total_ms,
+            "gateway_overhead_ms": max(0.0, total_ms - provider_ms),
+            "status_code": 200,
+            "status": "ok",
+        })
+        _emit_trace(request, trace_event)
         resp_headers = {
             "X-Tomato-Request-Id": request_id,
             "X-Tomato-Served-Provider": selected_provider.name,
-            "X-Tomato-Served-Model": completion.get("model") or selected_provider.model,
+            "X-Tomato-Served-Model": served_model,
         }
         if resolved_prompt_ref:
             resp_headers["X-Tomato-Prompt-Version"] = resolved_prompt_ref
         return JSONResponse(status_code=200, content=completion, headers=resp_headers)
+    except APIError as exc:
+        trace_event.update({
+            "policy": strategy,
+            "prompt_version": resolved_prompt_ref,
+            "status_code": exc.status_code,
+            "status": "rate_limited" if exc.status_code == 429 else "error",
+            "error_code": exc.code,
+            "error_message": exc.message,
+            "total_latency_ms": (time.perf_counter() - req_started) * 1000.0,
+        })
+        _emit_trace(request, trace_event)
+        raise
     except RedisError as exc:
         raise _error(
             503,
@@ -1123,10 +1234,17 @@ async def _stream_completion(
     payload: dict[str, Any],
     settings: Any,
     deadline: float,
+    trace_event: dict[str, Any] | None = None,
+    req_started: float | None = None,
+    strategy: str = "cheapest",
+    prompt_version: str | None = None,
 ) -> StreamingResponse:
+    stream_start_perf = time.perf_counter()
     selected, selected_stream, first_chunk, handle = await _provider_stream_start(
         request, session, team, api_key_id, request_id, period, providers, payload, settings, deadline
     )
+    ttft_ms = (time.perf_counter() - (req_started or stream_start_perf)) * 1000.0
+    overhead_ms = max(0.0, (stream_start_perf - (req_started or stream_start_perf)) * 1000.0)
 
     response_id = first_chunk.get("id", f"chatcmpl-{uuid.uuid4().hex}")
     created = first_chunk.get("created", int(time.time()))
@@ -1137,6 +1255,8 @@ async def _stream_completion(
             first_chunk.get("usage") if isinstance(first_chunk.get("usage"), dict) else None
         )
         completed = False
+        err_code: str | None = None
+        err_msg: str | None = None
         try:
             yield _sse_chunk(first_chunk, response_id, created, model)
             while True:
@@ -1159,14 +1279,19 @@ async def _stream_completion(
                     stream_usage = chunk["usage"]
                 yield _sse_chunk(chunk, response_id, created, model)
         except ProviderError as exc:
+            err_code = "stream_failed"
+            err_msg = redact_text(str(exc))
             await request.app.state.resilience.record_failure(selected.name)
-            error = {"error": {"message": redact_text(str(exc)), "type": "provider_error", "code": "stream_failed"}}
+            error = {"error": {"message": err_msg, "type": "provider_error", "code": "stream_failed"}}
             yield f"data: {json.dumps(error, separators=(',', ':'))}\n\n"
             return
         finally:
             await selected_stream.aclose()
             limiter = getattr(request.app.state, "budget_limiter", None)
             registry = request.app.state.providers
+            in_tok, out_tok, total_tok, _ = extract_reported_usage(
+                {"usage": stream_usage} if stream_usage is not None else None
+            )
             if completed and stream_usage is not None:
                 await _finalize_attempt(
                     session=session,
@@ -1188,12 +1313,45 @@ async def _stream_completion(
                     api_key_id=api_key_id,
                     usage_status="missing",
                 )
+            if trace_event is not None:
+                in_p, out_p, _ = _provider_prices(registry, selected.name)
+                fx = getattr(settings, "usd_to_inr_rate", Decimal("84.0"))
+                ref_micro = (
+                    compute_reference_cost_micro_inr(in_tok, out_tok, in_p, out_p, fx)
+                    if (in_tok is not None and out_tok is not None)
+                    else None
+                )
+                trace_event.update({
+                    "policy": strategy,
+                    "prompt_version": prompt_version,
+                    "provider": selected.name,
+                    "model": model,
+                    "fallback_used": providers[0].name != selected.name,
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "total_tokens": total_tok,
+                    "reference_cost_micro_inr": ref_micro,
+                    "ttft_ms": ttft_ms,
+                    "gateway_overhead_ms": overhead_ms,
+                    "total_latency_ms": (time.perf_counter() - (req_started or stream_start_perf)) * 1000.0,
+                    "status_code": 200 if completed else 502,
+                    "status": "ok" if completed else "error",
+                    "error_code": err_code,
+                    "error_message": err_msg,
+                })
+                _emit_trace(request, trace_event)
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
         events(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Tomato-Request-Id": request_id,
+            "X-Tomato-Served-Provider": selected.name,
+            "X-Tomato-Served-Model": model,
+        },
     )
 
 
