@@ -346,3 +346,31 @@ class TraceRecord(Base):
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class MockOrder(Base):
+    __tablename__ = "mock_orders"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    order_code: Mapped[str] = mapped_column(String(40), nullable=False, unique=True, index=True)
+    customer_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    item_summary: Mapped[str] = mapped_column(String(256), nullable=False)
+    amount_micro_inr: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)  # delivered, damaged, cancelled, refunded
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MockRefund(Base):
+    __tablename__ = "mock_refunds"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    idempotency_key: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
+    order_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("mock_orders.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    customer_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    amount_micro_inr: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reason: Mapped[str] = mapped_column(String(512), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="processed", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

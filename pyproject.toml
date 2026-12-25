@@ -24,6 +24,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["aiosqlite>=0.20,<1", "pytest>=8.3,<9", "pytest-asyncio>=0.24,<1", "respx>=0.21,<1"]
 embeddings = ["sentence-transformers>=3,<6"]
+agent = ["langgraph>=0.2,<2"]
 
 [tool.setuptools]
 packages = ["tomato_shared", "tomato_shared.providers", "gateway_app", "control_plane_app"]

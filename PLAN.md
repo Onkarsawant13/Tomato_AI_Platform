@@ -89,11 +89,11 @@ Tomato AI Platform is an independent repository and deployment. Work only in thi
 
 ## Phase 7 — LangGraph refund agent
 
-- [ ] Seed mock orders and implement `get_order_details`, `check_refund_eligibility`, `issue_refund`, `get_refund_status`.
-- [ ] All LLM calls exclusively through Tomato gateway's OpenAI-compatible API.
-- [ ] Application code enforces order ownership and eligibility; confirmation required before refund.
-- [ ] Transactional, idempotent refund writes.
-- [ ] Full request traces visible in dashboard.
+- [x] Separate `refund_agent` service with seeded mock orders (`ORD-1001`, `ORD-1002`, `ORD-1003`, `ORD-2001`) and tools: `get_order_details`, `check_refund_eligibility`, `issue_refund`, `get_refund_status`.
+- [x] All LLM calls go exclusively through Tomato gateway's OpenAI-compatible API; verified zero direct Gemini/Groq keys or endpoints in agent source.
+- [x] Application code enforces order ownership, deterministic refund eligibility, explicit user confirmation (cannot be bypassed by LLM alone), bounded iteration limit (`MAX_ITERATIONS=6`), and input validation.
+- [x] Transactional, idempotent refund writes verified in `tests/test_phase7_refund_agent.py`.
+- [x] Dashboard Agent tab integrated via Nginx `/api/agent/` proxy returning tool executions and gateway `X-Tomato-Request-Id` trace IDs.
 
 ## Phase 8 — Integration, load test and deployment
 

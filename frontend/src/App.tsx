@@ -1,6 +1,6 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 
-type Tab = "overview" | "governance" | "cache" | "prompts" | "traces" | "playground";
+type Tab = "overview" | "governance" | "cache" | "prompts" | "traces" | "playground" | "agent";
 type ConnectionStatus = "checking" | "connected" | "error";
 type Strategy = "cheapest" | "fastest" | "best_quality";
 
@@ -238,6 +238,12 @@ export default function App() {
   const [pgMeta, setPgMeta] = useState("");
   const [pgBusy, setPgBusy] = useState(false);
 
+  const [agentCustomer, setAgentCustomer] = useState("cust_asha");
+  const [agentMessage, setAgentMessage] = useState("My order ORD-1001 arrived damaged. Please help me get a refund.");
+  const [agentConfirmed, setAgentConfirmed] = useState(false);
+  const [agentBusy, setAgentBusy] = useState(false);
+  const [agentResult, setAgentResult] = useState<Record<string, unknown> | null>(null);
+
   useEffect(() => {
     void fetch("/api/eval/providers")
       .then(async (r) => {
@@ -422,7 +428,7 @@ export default function App() {
       </header>
 
       <nav className="tabs" aria-label="Dashboard sections">
-        {(["overview", "governance", "cache", "prompts", "traces", "playground"] as Tab[]).map((t) => (
+        {(["overview", "governance", "cache", "prompts", "traces", "playground", "agent"] as Tab[]).map((t) => (
           <button
             key={t}
             type="button"
@@ -434,7 +440,7 @@ export default function App() {
         ))}
       </nav>
 
-      {!adminKey && tab !== "playground" ? (
+      {!adminKey && tab !== "playground" && tab !== "agent" ? (
         <form className="card login-card" onSubmit={handleLogin}>
           <h2>Admin Authentication</h2>
           <p className="note">Enter <code>ADMIN_API_KEY</code> to load live metrics, governance, prompts, evaluations, and traces. Kept in page memory only (never stored in browser storage).</p>
@@ -453,7 +459,7 @@ export default function App() {
 
       {adminError && adminKey && <div className="card error-banner">{adminError}</div>}
 
-      {adminKey && teams.length > 0 && tab !== "playground" && (
+      {adminKey && teams.length > 0 && tab !== "playground" && tab !== "agent" && (
         <div className="team-bar">
           <label>
             Active team:
@@ -754,6 +760,47 @@ export default function App() {
           <button type="submit" disabled={pgBusy}>{pgBusy ? "Sending…" : "Send request"}</button>
           {pgMeta && <p className="mono note">{pgMeta}</p>}
           {pgOutput && <pre className="json-view">{pgOutput}</pre>}
+        </form>
+      )}
+
+      {tab === "agent" && (
+        <form
+          className="card form-stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setAgentBusy(true);
+            setAgentResult(null);
+            void fetch("/api/agent/chat", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                customer_id: agentCustomer,
+                message: agentMessage,
+                confirmed: agentConfirmed,
+              }),
+            })
+              .then(async (r) => setAgentResult((await r.json()) as Record<string, unknown>))
+              .catch((err: unknown) => setAgentResult({ error: err instanceof Error ? err.message : "Agent request failed" }))
+              .finally(() => setAgentBusy(false));
+          }}
+        >
+          <h2>LangGraph Refund-Resolution Reference Agent</h2>
+          <p className="note">Communicates with LLMs exclusively through Tomato&apos;s OpenAI-compatible gateway. Ownership, eligibility, explicit confirmation, and idempotent writes are enforced in application code.</p>
+          <div className="row">
+            <label>Customer ID
+              <select value={agentCustomer} onChange={(e) => setAgentCustomer(e.target.value)}>
+                <option value="cust_asha">cust_asha (ORD-1001 damaged, ORD-1002 delivered, ORD-1003 expired)</option>
+                <option value="cust_rohan">cust_rohan (ORD-2001 damaged)</option>
+              </select>
+            </label>
+          </div>
+          <label>Customer message<textarea rows={3} value={agentMessage} onChange={(e) => setAgentMessage(e.target.value)} required /></label>
+          <label style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <input type="checkbox" checked={agentConfirmed} onChange={(e) => setAgentConfirmed(e.target.checked)} />
+            I explicitly confirm issuing a refund if eligible
+          </label>
+          <button type="submit" disabled={agentBusy}>{agentBusy ? "Running agent…" : "Run refund agent"}</button>
+          {agentResult && <pre className="json-view">{JSON.stringify(agentResult, null, 2)}</pre>}
         </form>
       )}
     </main>
