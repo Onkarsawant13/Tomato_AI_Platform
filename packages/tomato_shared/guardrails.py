@@ -18,7 +18,7 @@ from typing import Any
 
 # Order matters: match emails and 12-digit Aadhaar-like IDs before phone numbers.
 _EMAIL_RE = re.compile(
-    r"(?<![\w.+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?![\w.-])"
+    r"(?<![\w.+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?![\w+-]|\.[A-Za-z0-9])"
 )
 _AADHAAR_RE = re.compile(
     r"(?<!\d)(?:[2-9]\d{3}[\s-]\d{4}[\s-]\d{4}|[2-9]\d{11})(?!\d)"

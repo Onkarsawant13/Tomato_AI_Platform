@@ -22,7 +22,7 @@ type DemoStatus = {
 function previewRedact(text: string): { redacted: string; counts: Record<string, number> } {
   const counts: Record<string, number> = {};
   const rules: Array<[string, RegExp, string]> = [
-    ["email", /(?<![\w.+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?![\w.-])/g, "[EMAIL]"],
+    ["email", /(?<![\w.+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?![\w+-]|\.[A-Za-z0-9])/g, "[EMAIL]"],
     ["aadhaar", /(?<!\d)(?:[2-9]\d{3}[\s-]\d{4}[\s-]\d{4}|[2-9]\d{11})(?!\d)/g, "[AADHAAR]"],
     ["pan", /(?<![A-Za-z0-9])[A-Za-z]{5}\d{4}[A-Za-z](?![A-Za-z0-9])/g, "[PAN]"],
     ["phone", /(?<!\d)(?:(?:\+|00)91[\s.-]?[6-9]\d{4}[\s.-]?\d{5}|(?:\+|00)91[\s.-]?[6-9]\d{9}|0[6-9]\d{9}|[6-9]\d{9})(?!\d)/g, "[PHONE]"],
