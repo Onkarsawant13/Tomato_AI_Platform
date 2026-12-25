@@ -1,0 +1,147 @@
+# Delivery plan and verification checklist
+
+Tomato AI Platform is an independent repository and deployment. Work only in this repository. Checklist status must reflect actual implementation and test evidence; do not mark a feature verified based on documentation alone. Phase 1 is the current delivery boundary; later phases are retained as required work, not silently dropped.
+
+## Phase 1 — Infrastructure and core real-provider gateway
+
+- [x] Verify `git rev-parse --show-toplevel` is `D:\tomato-ai-platform` and `git remote -v` points to `https://github.com/Onkarsawant13/Tomato_AI_Platform.git` before editing.
+- [x] Create standalone monorepo and service structure.
+- [x] Document full architecture, service responsibilities, lifecycle, models, and decisions in `ARCHITECTURE.md`.
+- [x] Configure Docker Compose, Nginx ingress, PostgreSQL/pgvector, Redis, health/readiness and independent startup.
+- [x] Add async SQLAlchemy models/Alembic migration for teams, hashed API keys, providers and routing policies.
+- [x] Implement FastAPI gateway/control-plane health/readiness.
+- [x] Implement secure key generation/hash/authentication and exact evaluator team/provider endpoints.
+- [x] Implemented Gemini adapter plus optional OpenAI adapter and `POST /v1/chat/completions`; free-tier Gemini/Groq defaults are tracked in the provider migration below.
+- [x] Test non-streaming, incremental SSE, tools and streamed tool-call deltas; retain credential-dependent real-provider smoke tests.
+- [x] Scaffold React/TypeScript dashboard with working API connection/navigation.
+- [x] Add GitHub Actions, environment docs, `.env.example`, `.gitignore`, and README.
+- [x] Run available test/build/Compose checks and report exact outcomes, dependencies and credentials.
+
+## Phase 2 — Routing, resilience and evaluator chaos verification
+
+- [ ] Per-team/per-route `cheapest`, `fastest`, and `best_quality` routing.
+- [ ] Filter unavailable and incompatible models before ranking.
+- [ ] Fallback for 429, 5xx and timeouts with bounded retries, jittered exponential backoff and overall request deadline.
+- [ ] Redis-backed closed/open/half-open circuit breakers with limited half-open probes.
+- [ ] Rank using observed latency and configured/evaluated quality.
+- [ ] Ensure fallback happens before first SSE chunk; never splice partial outputs from providers.
+- [ ] With `ENABLE_EVAL_HOOKS=true`, chaos header `X-Tomato-Chaos: fail-provider=<name>` consistently skips/fails the provider through all attempts, falls back, bypasses cache, and does not change global breaker state.
+- [ ] Unknown model identifiers, including `auto`, follow team policy.
+- [ ] Evaluator hooks remain disabled by default; public enablement includes global spend/safety limits that preserve contract.
+
+## Phase 3 — Budgets, rate limits and guardrails
+
+- [ ] Atomic per-key RPM enforcement in Redis.
+- [ ] Per-team INR and token budgets.
+- [ ] Reserve estimated maximum usage before every billable attempt, including fallback and repair.
+- [ ] Reconcile from actual provider-reported usage; never fabricate missing usage.
+- [ ] Idempotent usage ledger and durable reservation reconciliation.
+- [ ] Configurable model pricing and currency conversion; OpenAI-compatible 429 limit errors.
+- [ ] Redact phones, emails, Aadhaar-like and PAN-like IDs in all message fields/tool payloads before providers/traces; never log raw keys.
+- [ ] Configurable blocked-topic policy.
+- [ ] JSON-schema response validation and at most one automatic repair.
+- [ ] Schema-constrained streaming buffers/validates before emitting; document tradeoff. Ordinary streaming stays incremental.
+
+## Phase 4 — Semantic cache
+
+- [ ] Sentence Transformers embeddings and pgvector similarity search.
+- [ ] Configurable threshold and TTL; strict team isolation.
+- [ ] Exact cache before semantic lookup; prompt-version and context-aware matching.
+- [ ] Cache identity/filter includes system messages, model/routing config, generation parameters and policy versions.
+- [ ] Cache hit/miss metrics.
+- [ ] Exclude dynamic, personalized, ambiguous, structured-output, tool-based and identifier-specific inputs conservatively.
+- [ ] Tests cover false hits, negation, different order IDs, cross-team isolation and expired entries.
+- [ ] Document that similarity is heuristic and not a correctness guarantee.
+
+## Phase 5 — Prompt registry and evaluations
+
+- [ ] Immutable prompt versions, variables, promotion/rollback without deployment.
+- [ ] Resolve and record exact prompt version per request.
+- [ ] Evaluation datasets and expected outputs.
+- [ ] Background evaluations compare two prompt versions across two real models.
+- [ ] Report accuracy, latency, token usage, INR cost and failures; no fabricated metrics.
+- [ ] Expose progress/results through control plane and dashboard.
+
+## Phase 6 — Trace pipeline and dashboard
+
+- [ ] Trace every request with request/team IDs, policy, selected provider/model, attempts, input/output tokens, INR cost, latency, TTFT, gateway overhead, cache/fallback/status and prompt version.
+- [ ] Bounded non-blocking enqueue via Redis Streams; tracing never blocks LLM response.
+- [ ] Independent consumer-group worker with idempotent persistence, retry and dead-letter handling.
+- [ ] Queue backlog and dropped-event metrics; budget accounting independent of best-effort telemetry.
+- [ ] Prometheus and dashboard endpoints show p50/p95 latency, error rate, team spend, token usage, request volume, cache hit rate and provider health.
+- [ ] No hardcoded fake dashboard data; privileged admin APIs require authentication.
+
+## Phase 7 — LangGraph refund agent
+
+- [ ] Seed mock orders and implement `get_order_details`, `check_refund_eligibility`, `issue_refund`, `get_refund_status`.
+- [ ] All LLM calls exclusively through Tomato gateway's OpenAI-compatible API.
+- [ ] Application code enforces order ownership and eligibility; confirmation required before refund.
+- [ ] Transactional, idempotent refund writes.
+- [ ] Full request traces visible in dashboard.
+
+## Phase 8 — Integration, load test and deployment
+
+- [ ] Cross-service and failure-scenario integration tests.
+- [ ] Reproducible k6 test with 50 concurrent streams.
+- [ ] Measure gateway overhead independently from external provider latency; test p95 <50 ms target and report actual measurements only.
+- [ ] Validate public deployment through Nginx and confirm evaluator endpoints share gateway base URL.
+- [ ] No Kubernetes, Kafka or extra databases without demonstrated need.
+
+## Phase 9 — Optional bonus after all mandatory requirements pass
+
+- [ ] Authenticated, read-only MCP analytics server.
+- [ ] Deterministic A/B model routing with online metrics.
+- [ ] Hindi PII redaction including Devanagari digit normalization.
+- [ ] Optional shadow traffic: separate spend accounting and never run shadow tool calls.
+
+## Exact automated evaluator contract
+
+- [ ] `POST /api/eval/team` accepts omitted or empty JSON and optional `rpm`, `budget_inr`, `blocked_topics`.
+- [ ] Create exactly one team and exactly one newly generated API key; return `{"api_key":"generated_key"}`. Persist only the key hash; show raw key once.
+- [ ] `GET /api/eval/providers` returns exactly `{"providers":["gemini","groq"]}`.
+- [ ] `POST /v1/chat/completions` accepts `Authorization: Bearer <api_key>`, `stream: true`, and tools.
+- [ ] `X-Tomato-Chaos: fail-provider=<name>` fails/skips named provider consistently on each attempt and falls back to another healthy provider.
+- [ ] Chaos mode bypasses cached output and never poisons global circuit-breaker state.
+- [ ] Unrecognized models, especially `auto`, route using team policy.
+- [ ] Evaluator hooks/chaos are enabled only by `ENABLE_EVAL_HOOKS=true`; default is disabled.
+- [ ] When enabled publicly, global safety limits prevent uncontrolled spend without breaking the documented evaluator contract.
+- [ ] All evaluator endpoints are reachable at the same public base URL as the gateway.
+
+## Security and engineering acceptance
+
+- [ ] No real credentials committed; provider credentials injected at runtime.
+- [ ] Generated API keys are persisted only as hashes; no raw key in logs.
+- [ ] Async I/O and reusable connection pools; explicit timeouts and bounded concurrency.
+- [ ] No cross-team access; validate external input.
+- [ ] Meaningful tests cover failure behavior; no fabricated results, usage, benchmarks or dashboard values.
+- [ ] PostgreSQL/pgvector and Redis are the only shared data infrastructure.
+
+## Phase 1 command record
+
+Record command, working directory, exit status and concise output after each actual run:
+
+| Command | Result |
+| --- | --- |
+| `git rev-parse --show-toplevel` | `D:\tomato-ai-platform` |
+| `git remote -v` | Verified origin is `https://github.com/Onkarsawant13/Tomato_AI_Platform.git` |
+| `git status --short --branch` | `code0/c-users-sawan-code0-plans-tomato-ai-platform-phase-1` with implementation files present and untracked |
+| `python --version` | `.venv311`: Python 3.11.9; system `python`: Python 3.10.0 |
+| `node --version` | v22.14.0 |
+| `npm --version` | 10.9.2 |
+| `docker --version` | Docker 28.4.0 |
+| `docker compose version` | Docker Compose v2.39.2-desktop.1 |
+| `python -m pytest -q` | 11 passed, 2 credential-dependent integration tests skipped |
+| `npm --prefix frontend run build` | Vite build passed via `cd frontend && npm run build`; 29 modules built |
+| `docker compose config --quiet` | Passed exit status 0 |
+| `docker compose up --build -d` | Passed; all six application/data services started and gateway/control-plane became healthy |
+| `docker compose ps` | Postgres, Redis, gateway, control-plane and dashboard showed healthy/up; Nginx was healthy after startup |
+| `docker compose down` | Passed; stack stopped and removed |
+
+## Provider migration before Phase 2
+
+- [ ] Gemini `gemini-3.5-flash-lite` and Groq `openai/gpt-oss-20b` are the only automatic routing candidates; OpenAI adapter remains available but unregistered.
+- [ ] `X-Tomato-Chaos` accepts only the enabled names `gemini` and `groq` when evaluator hooks are enabled.
+- [ ] Groq compatibility tests cover endpoint, supported fields, deprecated `max_tokens` normalization, tools, SSE and provider-returned usage. Unsupported parameters and `n != 1` fail clearly; 429 responses are not retried.
+- [ ] Controlled fake-provider concurrency test does not call external APIs; live provider smoke tests are credential/quota gated.
+- [ ] Local Sentence Transformers runs from local model files only; no paid embedding API.
+- [ ] Seed/docs store published standard rates as dated reference costs, never as actual billed costs. Sources checked 2026-12-25: [Gemini](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite), [Groq](https://console.groq.com/docs/model/openai/gpt-oss-20b).

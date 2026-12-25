@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tomato-ai-platform"
+version = "0.1.0"
+description = "Independent OpenAI-compatible AI gateway and control plane"
+requires-python = ">=3.11"
+dependencies = [
+  "alembic>=1.13,<2",
+  "asyncpg>=0.29,<1",
+  "fastapi>=0.115,<1",
+  "httpx>=0.27,<1",
+  "openai>=1.55,<3",
+  "pydantic-settings>=2.6,<3",
+  "redis[hiredis]>=5,<6",
+  "sqlalchemy[asyncio]>=2.0.36,<3",
+  "uvicorn[standard]>=0.32,<1",
+]
+
+[project.optional-dependencies]
+dev = ["aiosqlite>=0.20,<1", "pytest>=8.3,<9", "pytest-asyncio>=0.24,<1", "respx>=0.21,<1"]
+embeddings = ["sentence-transformers>=3,<6"]
+
+[tool.setuptools]
+packages = ["tomato_shared", "tomato_shared.providers", "gateway_app", "control_plane_app"]
+
+[tool.setuptools.package-dir]
+tomato_shared = "packages/tomato_shared"
+"tomato_shared.providers" = "packages/tomato_shared/providers"
+gateway_app = "services/gateway/gateway_app"
+control_plane_app = "services/control_plane/control_plane_app"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests", "services", "packages"]
+pythonpath = ["packages", "services/gateway", "services/control_plane"]
+markers = ["integration: opt-in real-provider smoke tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
