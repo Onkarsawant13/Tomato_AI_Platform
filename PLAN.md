@@ -70,12 +70,13 @@ Tomato AI Platform is an independent repository and deployment. Work only in thi
 
 ## Phase 5 — Prompt registry and evaluations
 
-- [ ] Immutable prompt versions, variables, promotion/rollback without deployment.
-- [ ] Resolve and record exact prompt version per request.
-- [ ] Evaluation datasets and expected outputs.
-- [ ] Background evaluations compare two prompt versions across two real models.
-- [ ] Report accuracy, latency, token usage, INR cost and failures; no fabricated metrics.
-- [ ] Expose progress/results through control plane and dashboard.
+- [x] Immutable prompt versions, strict `{var}` variable validation, instant promotion/rollback without deployment.
+- [x] Resolve and record exact prompt version (`X-Tomato-Prompt-Version`) per request and cache context.
+- [x] Evaluation datasets and expected outputs persisted in PostgreSQL.
+- [x] Independent background `eval_worker` compares prompt versions across Gemini and Groq strictly through Tomato gateway with `X-Tomato-Cache: bypass`.
+- [x] Attribution-mismatch detection prevents crediting fallback model outputs to the requested evaluation model.
+- [x] Report accuracy, latency, token usage, reference INR cost and failures with no fabricated metrics (62 passed, 4 skipped).
+- [x] Expose datasets, evaluations, progress and comparison results through authenticated control-plane APIs.
 
 ## Phase 6 — Trace pipeline and dashboard
 

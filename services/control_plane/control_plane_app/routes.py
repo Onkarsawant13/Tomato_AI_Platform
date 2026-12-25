@@ -8,8 +8,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tomato_shared.budgets import current_budget_period, inr_to_micro_inr, micro_inr_to_inr_str
 from tomato_shared.db import get_session
-from tomato_shared.models import ApiKey, PolicyViolation, RoutingPolicy, Team, UsageLedger
-from tomato_shared.schemas import EvalTeamRequest, GovernanceUpdateRequest, RoutingPolicyRequest
+from tomato_shared.models import (
+    ApiKey,
+    EvalCase,
+    EvalDataset,
+    Evaluation,
+    EvaluationResult,
+    PolicyViolation,
+    Prompt,
+    PromptVersion,
+    RoutingPolicy,
+    Team,
+    UsageLedger,
+)
+from tomato_shared.prompts import PromptError, create_prompt_with_version, promote_prompt_version
+from tomato_shared.schemas import (
+    EvalDatasetCreateRequest,
+    EvalTeamRequest,
+    EvaluationCreateRequest,
+    GovernanceUpdateRequest,
+    PromptCreateRequest,
+    PromptPromoteRequest,
+    RoutingPolicyRequest,
+)
 from tomato_shared.security import create_api_key
 from tomato_shared.semantic_cache import get_cache_analytics
 from tomato_shared.settings import get_settings
@@ -318,3 +339,254 @@ async def cache_analytics(
     data = await get_cache_analytics(session, team_id=team_id)
     data["saved_reference_inr"] = micro_inr_to_inr_str(data["saved_reference_micro_inr"])
     return data
+
+
+@router.get("/api/admin/teams/{team_id}/prompts")
+async def list_prompts(
+    team_id: uuid.UUID,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, list[dict[str, object]]]:
+    _require_admin(authorization)
+    if await session.get(Team, team_id) is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    prompts = (await session.scalars(select(Prompt).where(Prompt.team_id == team_id).order_by(Prompt.slug))).all()
+    out: list[dict[str, object]] = []
+    for p in prompts:
+        versions = (
+            await session.scalars(
+                select(PromptVersion).where(PromptVersion.prompt_id == p.id).order_by(PromptVersion.version.desc())
+            )
+        ).all()
+        out.append({
+            "id": str(p.id),
+            "slug": p.slug,
+            "description": p.description,
+            "active_version_id": str(p.active_version_id) if p.active_version_id else None,
+            "active_version": next((v.version for v in versions if v.id == p.active_version_id), None),
+            "versions": [
+                {
+                    "id": str(v.id),
+                    "version": v.version,
+                    "system_template": v.system_template,
+                    "user_template": v.user_template,
+                    "variables": v.variables,
+                    "model_hint": v.model_hint,
+                    "created_at": v.created_at.isoformat() if v.created_at else None,
+                }
+                for v in versions
+            ],
+        })
+    return {"prompts": out}
+
+
+@router.post("/api/admin/teams/{team_id}/prompts")
+async def create_prompt_version_api(
+    team_id: uuid.UUID,
+    body: PromptCreateRequest,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    if await session.get(Team, team_id) is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    try:
+        prompt, ver = await create_prompt_with_version(
+            session,
+            team_id=team_id,
+            slug=body.slug,
+            description=body.description,
+            system_template=body.system_template,
+            user_template=body.user_template,
+            variables=body.variables,
+            model_hint=body.model_hint,
+            activate=body.activate,
+        )
+    except PromptError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {
+        "prompt_id": str(prompt.id),
+        "slug": prompt.slug,
+        "version": ver.version,
+        "version_id": str(ver.id),
+        "variables": ver.variables,
+        "active": prompt.active_version_id == ver.id,
+    }
+
+
+@router.post("/api/admin/teams/{team_id}/prompts/{slug}/promote")
+async def promote_prompt_version_api(
+    team_id: uuid.UUID,
+    slug: str,
+    body: PromptPromoteRequest,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    if await session.get(Team, team_id) is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    try:
+        prompt, ver = await promote_prompt_version(
+            session, team_id=team_id, slug=slug, version_number=body.version
+        )
+    except PromptError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {"slug": prompt.slug, "active_version": ver.version, "active_version_id": str(ver.id)}
+
+
+@router.get("/api/admin/teams/{team_id}/eval-datasets")
+async def list_eval_datasets(
+    team_id: uuid.UUID,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, list[dict[str, object]]]:
+    _require_admin(authorization)
+    datasets = (
+        await session.scalars(select(EvalDataset).where(EvalDataset.team_id == team_id).order_by(desc(EvalDataset.created_at)))
+    ).all()
+    out: list[dict[str, object]] = []
+    for ds in datasets:
+        cases = (await session.scalars(select(EvalCase).where(EvalCase.dataset_id == ds.id))).all()
+        out.append({
+            "id": str(ds.id),
+            "name": ds.name,
+            "description": ds.description,
+            "case_count": len(cases),
+            "created_at": ds.created_at.isoformat() if ds.created_at else None,
+        })
+    return {"datasets": out}
+
+
+@router.post("/api/admin/teams/{team_id}/eval-datasets")
+async def create_eval_dataset(
+    team_id: uuid.UUID,
+    body: EvalDatasetCreateRequest,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    if await session.get(Team, team_id) is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    ds = EvalDataset(team_id=team_id, name=body.name, description=body.description)
+    session.add(ds)
+    await session.flush()
+    for case in body.cases:
+        session.add(
+            EvalCase(
+                dataset_id=ds.id,
+                input_text=case.input_text,
+                expected_output=case.expected_output,
+                variables=case.variables,
+            )
+        )
+    await session.commit()
+    return {"id": str(ds.id), "name": ds.name, "case_count": len(body.cases)}
+
+
+@router.get("/api/admin/teams/{team_id}/evaluations")
+async def list_evaluations(
+    team_id: uuid.UUID,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, list[dict[str, object]]]:
+    _require_admin(authorization)
+    rows = (
+        await session.scalars(select(Evaluation).where(Evaluation.team_id == team_id).order_by(desc(Evaluation.created_at)))
+    ).all()
+    return {
+        "evaluations": [
+            {
+                "id": str(ev.id),
+                "dataset_id": str(ev.dataset_id),
+                "status": ev.status,
+                "prompt_versions": ev.prompt_versions,
+                "models": ev.models,
+                "total_cases": ev.total_cases,
+                "completed_cases": ev.completed_cases,
+                "summary": ev.summary,
+                "error_message": ev.error_message,
+                "created_at": ev.created_at.isoformat() if ev.created_at else None,
+                "completed_at": ev.completed_at.isoformat() if ev.completed_at else None,
+            }
+            for ev in rows
+        ]
+    }
+
+
+@router.post("/api/admin/teams/{team_id}/evaluations")
+async def create_evaluation(
+    team_id: uuid.UUID,
+    body: EvaluationCreateRequest,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    if await session.get(Team, team_id) is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    try:
+        ds_uuid = uuid.UUID(body.dataset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid dataset_id") from exc
+    ds = await session.get(EvalDataset, ds_uuid)
+    if ds is None or ds.team_id != team_id:
+        raise HTTPException(status_code=404, detail="Dataset not found for team")
+    case_count = len((await session.scalars(select(EvalCase).where(EvalCase.dataset_id == ds.id))).all())
+    ev = Evaluation(
+        team_id=team_id,
+        dataset_id=ds.id,
+        status="queued",
+        prompt_versions=[t.model_dump() for t in body.prompt_versions],
+        models=body.models,
+        total_cases=case_count * len(body.prompt_versions) * len(body.models),
+        completed_cases=0,
+    )
+    session.add(ev)
+    await session.commit()
+    return {"id": str(ev.id), "status": ev.status, "total_cases": ev.total_cases}
+
+
+@router.get("/api/admin/evaluations/{evaluation_id}")
+async def get_evaluation_detail(
+    evaluation_id: uuid.UUID,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    ev = await session.get(Evaluation, evaluation_id)
+    if ev is None:
+        raise HTTPException(status_code=404, detail="Evaluation not found")
+    results = (
+        await session.scalars(select(EvaluationResult).where(EvaluationResult.evaluation_id == ev.id))
+    ).all()
+    return {
+        "id": str(ev.id),
+        "team_id": str(ev.team_id),
+        "dataset_id": str(ev.dataset_id),
+        "status": ev.status,
+        "prompt_versions": ev.prompt_versions,
+        "models": ev.models,
+        "total_cases": ev.total_cases,
+        "completed_cases": ev.completed_cases,
+        "summary": ev.summary,
+        "error_message": ev.error_message,
+        "results": [
+            {
+                "id": str(r.id),
+                "prompt_slug": r.prompt_slug,
+                "prompt_version": r.prompt_version,
+                "requested_model": r.requested_model,
+                "served_model": r.served_model,
+                "served_provider": r.served_provider,
+                "attribution_mismatch": r.attribution_mismatch,
+                "output_text": r.output_text,
+                "expected_output": r.expected_output,
+                "passed": r.passed,
+                "latency_ms": r.latency_ms,
+                "input_tokens": r.input_tokens,
+                "output_tokens": r.output_tokens,
+                "reference_cost_inr": micro_inr_to_inr_str(r.reference_cost_micro_inr),
+                "error": r.error,
+            }
+            for r in results
+        ],
+    }

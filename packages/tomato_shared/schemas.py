@@ -48,3 +48,52 @@ class ChatCompletionRequest(BaseModel):
 
     def provider_payload(self) -> dict[str, Any]:
         return self.model_dump(exclude_none=True)
+
+
+class PromptCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str = Field(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_.-]+$")
+    description: str = Field(default="", max_length=512)
+    system_template: str = Field(min_length=1, max_length=16_000)
+    user_template: str | None = Field(default=None, max_length=16_000)
+    variables: list[str] | None = Field(default=None, max_length=50)
+    model_hint: str | None = Field(default=None, max_length=120)
+    activate: bool = True
+
+
+class PromptPromoteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+
+
+class EvalCaseInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input_text: str = Field(min_length=1, max_length=8_000)
+    expected_output: str = Field(min_length=1, max_length=4_000)
+    variables: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvalDatasetCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=512)
+    cases: list[EvalCaseInput] = Field(min_length=1, max_length=50)
+
+
+class EvalPromptTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_slug: str = Field(min_length=1, max_length=120)
+    version: int = Field(ge=1)
+
+
+class EvaluationCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str
+    prompt_versions: list[EvalPromptTarget] = Field(min_length=1, max_length=6)
+    models: list[str] = Field(min_length=1, max_length=4)

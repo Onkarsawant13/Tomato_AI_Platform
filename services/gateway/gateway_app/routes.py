@@ -33,6 +33,7 @@ from tomato_shared.json_validation import (
     validate_json_output,
 )
 from tomato_shared.models import ApiKey, PolicyViolation, RoutingPolicy, Team
+from tomato_shared.prompts import PromptError, render_template, resolve_prompt_version
 from tomato_shared.providers.base import ChatProvider, ProviderError
 from tomato_shared.schemas import ChatCompletionRequest
 from tomato_shared.security import hash_api_key, secure_hash_matches
@@ -735,7 +736,9 @@ async def chat_completions(
     x_tomato_chaos: str | None = Header(default=None, alias="X-Tomato-Chaos"),
     x_tomato_route: str | None = Header(default=None, alias="X-Tomato-Route"),
     x_tomato_cache: str | None = Header(default=None, alias="X-Tomato-Cache"),
+    x_tomato_prompt: str | None = Header(default=None, alias="X-Tomato-Prompt"),
     x_tomato_prompt_version: str | None = Header(default=None, alias="X-Tomato-Prompt-Version"),
+    x_tomato_prompt_vars: str | None = Header(default=None, alias="X-Tomato-Prompt-Vars"),
 ) -> Any:
     settings = get_settings()
     request_id = f"req_{uuid.uuid4().hex}"
@@ -746,6 +749,43 @@ async def chat_completions(
     period = current_budget_period(mode=getattr(settings, "budget_period", "monthly"))
 
     payload = body.provider_payload()
+    resolved_prompt_ref: str | None = x_tomato_prompt_version
+
+    # 0. Optional Prompt Registry resolution (before guardrails so rendered content is checked!).
+    if x_tomato_prompt and hasattr(session, "scalar"):
+        pinned_ver: int | None = None
+        if x_tomato_prompt_version:
+            try:
+                pinned_ver = int(x_tomato_prompt_version.lstrip("v"))
+            except ValueError as exc:
+                raise _error(400, "X-Tomato-Prompt-Version must be a positive integer", "invalid_prompt_version") from exc
+        prompt_vars: dict[str, Any] = {}
+        if x_tomato_prompt_vars:
+            try:
+                parsed_vars = json.loads(x_tomato_prompt_vars)
+                if not isinstance(parsed_vars, dict):
+                    raise ValueError("must be a JSON object")
+                prompt_vars = parsed_vars
+            except ValueError as exc:
+                raise _error(400, "X-Tomato-Prompt-Vars must be a valid JSON object", "invalid_prompt_vars") from exc
+        try:
+            prompt_obj, prompt_ver_obj = await resolve_prompt_version(
+                session, team_id=team.id, slug=x_tomato_prompt.strip(), version_number=pinned_ver
+            )
+            rendered_system = render_template(
+                prompt_ver_obj.system_template, prompt_vars, prompt_ver_obj.variables
+            )
+            resolved_prompt_ref = f"{prompt_obj.slug}@v{prompt_ver_obj.version}"
+            messages = list(payload.get("messages", []))
+            messages.insert(0, {"role": "system", "content": rendered_system})
+            if prompt_ver_obj.user_template:
+                rendered_user = render_template(
+                    prompt_ver_obj.user_template, prompt_vars, prompt_ver_obj.variables
+                )
+                messages.append({"role": "user", "content": rendered_user})
+            payload["messages"] = messages
+        except PromptError as exc:
+            raise _error(exc.status_code, str(exc), "prompt_error", error_type="invalid_request_error") from exc
 
     # 1. Validate client-provided JSON schema (never resolve remote refs).
     try:
@@ -881,7 +921,7 @@ async def chat_completions(
                 strategy=strategy,
                 requested_model=body.model,
                 guardrail_policy_version=getattr(team, "guardrail_policy_version", 1),
-                prompt_version=x_tomato_prompt_version,
+                prompt_version=resolved_prompt_ref,
             )
             cache_hit = await lookup_cache(
                 session,
@@ -981,11 +1021,18 @@ async def chat_completions(
                 response_payload=completion,
                 provider=selected_provider.name,
                 model=selected_provider.model,
-                prompt_version=x_tomato_prompt_version,
+                prompt_version=resolved_prompt_ref,
                 reference_cost_micro_inr=saved_micro,
                 ttl_seconds=int(getattr(settings, "cache_ttl_seconds", 3600)),
             )
-        return completion
+        resp_headers = {
+            "X-Tomato-Request-Id": request_id,
+            "X-Tomato-Served-Provider": selected_provider.name,
+            "X-Tomato-Served-Model": completion.get("model") or selected_provider.model,
+        }
+        if resolved_prompt_ref:
+            resp_headers["X-Tomato-Prompt-Version"] = resolved_prompt_ref
+        return JSONResponse(status_code=200, content=completion, headers=resp_headers)
     except RedisError as exc:
         raise _error(
             503,
