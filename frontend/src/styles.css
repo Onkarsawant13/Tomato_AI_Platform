@@ -36,6 +36,12 @@ h2 { margin: 0 0 10px; font-size: 16px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
 .login-card { max-width: 560px; }
 .error-banner { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; margin-bottom: 14px; }
+.success-banner { border-color: rgba(34, 197, 94, 0.45); color: #86efac; margin-bottom: 14px; background: rgba(34, 197, 94, 0.08); }
+.key-reveal-banner { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.08); margin-bottom: 14px; display: flex; flex-direction: column; gap: 10px; }
+.key-reveal-banner input { flex: 1; min-width: 220px; }
+.check-label { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 13px; cursor: pointer; }
+.agent-answer { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.agent-answer p { margin: 6px 0 0; font-size: 14px; line-height: 1.45; }
 .team-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
 .team-bar label { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
 
@@ -80,3 +86,8 @@ tr.clickable:hover { background: var(--surface-2); }
 .version-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .version-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; background: var(--surface-2); padding: 8px 10px; border-radius: 8px; font-size: 12px; }
 .json-view { background: #0a0c10; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 12px; max-height: 420px; }
+
+@media (max-width: 640px) {
+  .row > label { min-width: 100%; }
+  .team-bar { flex-direction: column; align-items: stretch; }
+}

@@ -13,6 +13,17 @@ class EvalTeamRequest(BaseModel):
     blocked_topics: list[str] = Field(default_factory=list, max_length=100)
 
 
+class AdminTeamCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120, pattern=r"^[a-zA-Z0-9_.\- ]+$")
+    rpm_limit: int | None = Field(default=60, ge=0, le=100_000)
+    budget_inr: Decimal | None = Field(default=Decimal("100"), ge=0, le=1_000_000_000)
+    token_budget: int | None = Field(default=None, ge=0, le=10_000_000_000)
+    blocked_topics: list[str] = Field(default_factory=list, max_length=100)
+    default_strategy: Literal["cheapest", "fastest", "best_quality"] = "cheapest"
+
+
 class GovernanceUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

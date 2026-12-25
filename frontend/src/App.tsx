@@ -14,7 +14,25 @@ type ProviderHealth = {
   fallback_count: number;
 };
 
-type Team = { id: string; name: string };
+type Team = {
+  id: string;
+  name: string;
+  rpm_limit: number | null;
+  budget_inr: string | null;
+  token_budget: number | null;
+  blocked_topics: string[];
+  active_api_keys: number;
+  revoked_api_keys: number;
+  created_at: string | null;
+};
+
+type TeamApiKey = {
+  id: string;
+  key_prefix: string;
+  revoked: boolean;
+  created_at: string | null;
+};
+
 type RoutingPolicy = {
   route: string;
   strategy: Strategy;
@@ -43,6 +61,20 @@ type GovernanceData = {
   };
 };
 
+type CacheAnalytics = {
+  exact_hits: number;
+  semantic_hits: number;
+  total_hits: number;
+  misses: number;
+  bypasses: number;
+  hit_rate: number;
+  avg_exact_latency_ms: number | null;
+  avg_semantic_latency_ms: number | null;
+  saved_reference_inr?: string | null;
+  saved_reference_micro_inr: number;
+  active_entries: number;
+};
+
 type OverviewMetrics = {
   total_requests: number;
   error_count: number;
@@ -68,20 +100,6 @@ type OverviewMetrics = {
   }>;
 };
 
-type CacheAnalytics = {
-  exact_hits: number;
-  semantic_hits: number;
-  total_hits: number;
-  misses: number;
-  bypasses: number;
-  hit_rate: number;
-  avg_exact_latency_ms: number | null;
-  avg_semantic_latency_ms: number | null;
-  saved_reference_inr?: string | null;
-  saved_reference_micro_inr: number;
-  active_entries: number;
-};
-
 type TraceItem = {
   request_id: string;
   team_id: string | null;
@@ -93,6 +111,7 @@ type TraceItem = {
   fallback_used: boolean;
   input_tokens: number | null;
   output_tokens: number | null;
+  total_tokens?: number | null;
   reference_cost_inr: string | null;
   total_latency_ms: number;
   ttft_ms: number | null;
@@ -146,12 +165,15 @@ type PromptRecord = {
   }>;
 };
 
+type EvalDataset = { id: string; name: string; description: string; case_count: number; created_at: string | null };
+
 type EvalSummary = {
   id: string;
   status: string;
   total_cases: number;
   completed_cases: number;
   models: string[];
+  error_message?: string | null;
   summary: Record<string, {
     prompt_slug: string;
     prompt_version: number;
@@ -164,10 +186,36 @@ type EvalSummary = {
   }>;
 };
 
+type MockOrder = {
+  order_code: string;
+  customer_id: string;
+  item_summary: string;
+  amount_inr: string;
+  status: string;
+  delivered_at: string | null;
+};
+
+type AgentResponse = {
+  answer?: string;
+  tool_executions?: Array<{ tool: string; arguments: Record<string, unknown>; result: Record<string, unknown> }>;
+  gateway_request_ids?: string[];
+  iterations?: number;
+  detail?: string;
+  error?: string;
+};
+
 const providerModels: Record<string, string> = {
   gemini: "gemini-3.5-flash-lite",
   groq: "openai/gpt-oss-20b",
 };
+
+const DEFAULT_EVAL_CASES = JSON.stringify(
+  [
+    { input_text: "What is the refund decision?", expected_output: "REFUND_OK" },
+  ],
+  null,
+  2,
+);
 
 async function adminFetch<T>(path: string, key: string, init?: RequestInit): Promise<T> {
   const isLoopback = ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);
@@ -179,8 +227,15 @@ async function adminFetch<T>(path: string, key: string, init?: RequestInit): Pro
   headers.set("Authorization", `Bearer ${key}`);
   const response = await fetch(path, { ...init, headers });
   if (!response.ok) {
-    const detail = await response.text();
-    throw new Error(`HTTP ${response.status}: ${detail}`);
+    let msg = `HTTP ${response.status}`;
+    try {
+      const body = (await response.json()) as { detail?: string };
+      if (body.detail) msg = `HTTP ${response.status}: ${body.detail}`;
+    } catch {
+      const text = await response.text();
+      if (text) msg = `HTTP ${response.status}: ${text.slice(0, 200)}`;
+    }
+    throw new Error(msg);
   }
   return (await response.json()) as T;
 }
@@ -200,9 +255,22 @@ export default function App() {
   const [adminInput, setAdminInput] = useState("");
   const [adminKey, setAdminKey] = useState("");
   const [adminError, setAdminError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [loadingCore, setLoadingCore] = useState(false);
 
   const [teams, setTeams] = useState<Team[]>([]);
   const [teamId, setTeamId] = useState("");
+  const [apiKeys, setApiKeys] = useState<TeamApiKey[]>([]);
+  const [revealedKey, setRevealedKey] = useState<{ teamName: string; rawKey: string } | null>(null);
+  const [showCreateTeam, setShowCreateTeam] = useState(false);
+  const [newTeamName, setNewTeamName] = useState("");
+  const [newTeamRpm, setNewTeamRpm] = useState("60");
+  const [newTeamBudgetInr, setNewTeamBudgetInr] = useState("100");
+  const [newTeamTokenBudget, setNewTeamTokenBudget] = useState("");
+  const [newTeamTopics, setNewTeamTopics] = useState("");
+  const [newTeamStrategy, setNewTeamStrategy] = useState<Strategy>("cheapest");
+  const [creatingTeam, setCreatingTeam] = useState(false);
+
   const [health, setHealth] = useState<ProviderHealth[]>([]);
   const [overview, setOverview] = useState<OverviewMetrics | null>(null);
 
@@ -211,12 +279,14 @@ export default function App() {
   const [strategy, setStrategy] = useState<Strategy>("cheapest");
   const [geminiQuality, setGeminiQuality] = useState("0.5");
   const [groqQuality, setGroqQuality] = useState("0.5");
+  const [savingPolicy, setSavingPolicy] = useState(false);
 
   const [gov, setGov] = useState<GovernanceData | null>(null);
   const [rpmInput, setRpmInput] = useState("");
   const [budgetInrInput, setBudgetInrInput] = useState("");
   const [tokenBudgetInput, setTokenBudgetInput] = useState("");
   const [topicsInput, setTopicsInput] = useState("");
+  const [savingGov, setSavingGov] = useState(false);
   const [ledger, setLedger] = useState<LedgerEntry[]>([]);
   const [violations, setViolations] = useState<Violation[]>([]);
 
@@ -224,25 +294,46 @@ export default function App() {
   const [prompts, setPrompts] = useState<PromptRecord[]>([]);
   const [newSlug, setNewSlug] = useState("assistant");
   const [newSysPrompt, setNewSysPrompt] = useState("You are a concise Tomato support assistant.");
+  const [datasets, setDatasets] = useState<EvalDataset[]>([]);
+  const [dsName, setDsName] = useState("smoke-eval");
+  const [dsCasesJson, setDsCasesJson] = useState(DEFAULT_EVAL_CASES);
   const [evals, setEvals] = useState<EvalSummary[]>([]);
+  const [evalDatasetId, setEvalDatasetId] = useState("");
+  const [evalPromptSlug, setEvalPromptSlug] = useState("");
+  const [evalVersions, setEvalVersions] = useState("1");
+  const [evalUseGemini, setEvalUseGemini] = useState(true);
+  const [evalUseGroq, setEvalUseGroq] = useState(true);
 
   const [traces, setTraces] = useState<TraceItem[]>([]);
+  const [traceStatusFilter, setTraceStatusFilter] = useState("");
+  const [traceProviderFilter, setTraceProviderFilter] = useState("");
   const [selectedTrace, setSelectedTrace] = useState<TraceItem | null>(null);
 
   const [pgKey, setPgKey] = useState("");
   const [pgModel, setPgModel] = useState("auto");
   const [pgRoute, setPgRoute] = useState("default");
+  const [pgPromptSlug, setPgPromptSlug] = useState("");
+  const [pgPromptVersion, setPgPromptVersion] = useState("");
   const [pgChaos, setPgChaos] = useState("");
+  const [pgStream, setPgStream] = useState(false);
   const [pgMessage, setPgMessage] = useState("Explain how Tomato AI gateway handles provider fallback.");
   const [pgOutput, setPgOutput] = useState("");
   const [pgMeta, setPgMeta] = useState("");
   const [pgBusy, setPgBusy] = useState(false);
 
   const [agentCustomer, setAgentCustomer] = useState("cust_asha");
-  const [agentMessage, setAgentMessage] = useState("My order ORD-1001 arrived damaged. Please help me get a refund.");
+  const [agentOrders, setAgentOrders] = useState<MockOrder[]>([]);
+  const [agentOrdersErr, setAgentOrdersErr] = useState("");
+  const [agentMessage, setAgentMessage] = useState("My order ORD-1001 arrived damaged. Please check eligibility.");
   const [agentConfirmed, setAgentConfirmed] = useState(false);
   const [agentBusy, setAgentBusy] = useState(false);
-  const [agentResult, setAgentResult] = useState<Record<string, unknown> | null>(null);
+  const [agentResult, setAgentResult] = useState<AgentResponse | null>(null);
+
+  const flashNotice = (msg: string) => {
+    setNotice(msg);
+    setAdminError("");
+    window.setTimeout(() => setNotice((cur) => (cur === msg ? "" : cur)), 5000);
+  };
 
   useEffect(() => {
     void fetch("/api/eval/providers")
@@ -255,15 +346,38 @@ export default function App() {
       .catch(() => setStatus("error"));
   }, []);
 
+  const loadAgentOrders = useCallback(async (cid: string) => {
+    setAgentOrdersErr("");
+    try {
+      const r = await fetch(`/api/agent/orders?customer_id=${encodeURIComponent(cid)}`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = (await r.json()) as { orders: MockOrder[] };
+      setAgentOrders(d.orders);
+    } catch (err) {
+      setAgentOrders([]);
+      setAgentOrdersErr(err instanceof Error ? err.message : "Failed to load orders");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === "agent") {
+      void loadAgentOrders(agentCustomer);
+    }
+  }, [tab, agentCustomer, loadAgentOrders]);
+
   const refreshCore = useCallback(async () => {
     if (!adminKey) return;
+    setLoadingCore(true);
     try {
+      const traceParams = new URLSearchParams({ limit: "50" });
+      if (traceStatusFilter) traceParams.set("status", traceStatusFilter);
+      if (traceProviderFilter) traceParams.set("provider", traceProviderFilter);
       const [teamRes, healthRes, ovRes, cacheRes, traceRes] = await Promise.all([
         adminFetch<{ teams: Team[] }>("/api/admin/teams", adminKey),
         adminFetch<{ providers: ProviderHealth[] }>("/api/admin/providers/health", adminKey),
         adminFetch<OverviewMetrics>("/api/admin/metrics/overview", adminKey),
         adminFetch<CacheAnalytics>("/api/admin/cache/analytics", adminKey),
-        adminFetch<{ traces: TraceItem[] }>("/api/admin/traces?limit=50", adminKey),
+        adminFetch<{ traces: TraceItem[] }>(`/api/admin/traces?${traceParams.toString()}`, adminKey),
       ]);
       setTeams(teamRes.teams);
       setHealth(healthRes.providers);
@@ -271,27 +385,38 @@ export default function App() {
       setCacheData(cacheRes);
       setTraces(traceRes.traces);
       setAdminError("");
-      if (!teamId && teamRes.teams.length > 0) {
+      if ((!teamId || !teamRes.teams.some((t) => t.id === teamId)) && teamRes.teams.length > 0) {
         setTeamId(teamRes.teams[0].id);
       }
     } catch (err) {
       setAdminError(err instanceof Error ? err.message : "Failed to load admin data");
+    } finally {
+      setLoadingCore(false);
     }
-  }, [adminKey, teamId]);
+  }, [adminKey, teamId, traceStatusFilter, traceProviderFilter]);
 
   const refreshTeamDetails = useCallback(async () => {
     if (!adminKey || !teamId) return;
     try {
-      const [polRes, govRes, ledRes, vioRes, prRes, evRes] = await Promise.all([
+      const [polRes, govRes, keyRes, ledRes, vioRes, prRes, dsRes, evRes] = await Promise.all([
         adminFetch<{ policies: RoutingPolicy[] }>(`/api/admin/teams/${teamId}/routing-policies`, adminKey),
         adminFetch<GovernanceData>(`/api/admin/teams/${teamId}/governance`, adminKey),
+        adminFetch<{ api_keys: TeamApiKey[] }>(`/api/admin/teams/${teamId}/api-keys`, adminKey),
         adminFetch<{ entries: LedgerEntry[] }>(`/api/admin/teams/${teamId}/usage-ledger?limit=30`, adminKey),
         adminFetch<{ violations: Violation[] }>(`/api/admin/policy-violations?team_id=${teamId}&limit=30`, adminKey),
         adminFetch<{ prompts: PromptRecord[] }>(`/api/admin/teams/${teamId}/prompts`, adminKey),
+        adminFetch<{ datasets: EvalDataset[] }>(`/api/admin/teams/${teamId}/eval-datasets`, adminKey),
         adminFetch<{ evaluations: EvalSummary[] }>(`/api/admin/teams/${teamId}/evaluations`, adminKey),
       ]);
       setPolicies(polRes.policies);
+      const selectedPol = polRes.policies.find((p) => p.route === route);
+      if (selectedPol) {
+        setStrategy(selectedPol.strategy);
+        setGeminiQuality(String(selectedPol.quality_scores.gemini ?? 0.5));
+        setGroqQuality(String(selectedPol.quality_scores.groq ?? 0.5));
+      }
       setGov(govRes);
+      setApiKeys(keyRes.api_keys);
       setRpmInput(govRes.rpm_limit === null ? "" : String(govRes.rpm_limit));
       setBudgetInrInput(govRes.budget_inr ?? "");
       setTokenBudgetInput(govRes.token_budget === null ? "" : String(govRes.token_budget));
@@ -299,16 +424,19 @@ export default function App() {
       setLedger(ledRes.entries);
       setViolations(vioRes.violations);
       setPrompts(prRes.prompts);
+      if (!evalPromptSlug && prRes.prompts.length > 0) setEvalPromptSlug(prRes.prompts[0].slug);
+      setDatasets(dsRes.datasets);
+      if (!evalDatasetId && dsRes.datasets.length > 0) setEvalDatasetId(dsRes.datasets[0].id);
       setEvals(evRes.evaluations);
     } catch (err) {
-      setAdminError(err instanceof Error ? err.message : "Failed to load team governance data");
+      setAdminError(err instanceof Error ? err.message : "Failed to load team details");
     }
-  }, [adminKey, teamId]);
+  }, [adminKey, teamId, route, evalDatasetId, evalPromptSlug]);
 
   useEffect(() => {
     if (!adminKey) return;
     void refreshCore();
-    const timer = window.setInterval(() => void refreshCore(), 6000);
+    const timer = window.setInterval(() => void refreshCore(), 8000);
     return () => window.clearInterval(timer);
   }, [adminKey, refreshCore]);
 
@@ -323,59 +451,235 @@ export default function App() {
     setAdminKey(adminInput.trim());
   };
 
+  const handleLogout = () => {
+    setAdminKey("");
+    setAdminInput("");
+    setRevealedKey(null);
+    setTeams([]);
+    setTeamId("");
+    setAdminError("");
+    setNotice("");
+  };
+
+  const handleCreateTeam = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!adminKey) return;
+    setCreatingTeam(true);
+    setAdminError("");
+    try {
+      const topics = newTeamTopics.split(",").map((t) => t.trim()).filter(Boolean);
+      const created = await adminFetch<{ id: string; name: string; api_key: string }>(
+        "/api/admin/teams",
+        adminKey,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            name: newTeamName.trim(),
+            rpm_limit: newTeamRpm === "" ? null : Number(newTeamRpm),
+            budget_inr: newTeamBudgetInr === "" ? null : newTeamBudgetInr,
+            token_budget: newTeamTokenBudget === "" ? null : Number(newTeamTokenBudget),
+            blocked_topics: topics,
+            default_strategy: newTeamStrategy,
+          }),
+        },
+      );
+      setRevealedKey({ teamName: created.name, rawKey: created.api_key });
+      setTeamId(created.id);
+      setNewTeamName("");
+      setNewTeamTopics("");
+      setShowCreateTeam(false);
+      await refreshCore();
+      flashNotice(`Created team "${created.name}" and generated its first API key.`);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Failed to create team");
+    } finally {
+      setCreatingTeam(false);
+    }
+  };
+
+  const handleGenerateKey = async () => {
+    if (!adminKey || !teamId) return;
+    try {
+      const created = await adminFetch<{ api_key: string }>(
+        `/api/admin/teams/${teamId}/api-keys`,
+        adminKey,
+        { method: "POST", body: "{}" },
+      );
+      const activeTeam = teams.find((t) => t.id === teamId);
+      setRevealedKey({ teamName: activeTeam?.name ?? teamId, rawKey: created.api_key });
+      await refreshTeamDetails();
+      await refreshCore();
+      flashNotice("Generated new API key. Copy it now — it will not be shown again.");
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Failed to generate API key");
+    }
+  };
+
+  const handleRevokeKey = async (keyId: string, prefix: string) => {
+    if (!adminKey || !teamId) return;
+    if (!window.confirm(`Revoke API key ${prefix}…? Clients using it will immediately receive HTTP 401.`)) return;
+    try {
+      await adminFetch(`/api/admin/teams/${teamId}/api-keys/${keyId}/revoke`, adminKey, { method: "POST" });
+      await refreshTeamDetails();
+      await refreshCore();
+      flashNotice(`Revoked API key ${prefix}….`);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Failed to revoke API key");
+    }
+  };
+
   const handleSavePolicy = async (e: FormEvent) => {
     e.preventDefault();
     if (!adminKey || !teamId) return;
-    await adminFetch<RoutingPolicy>(`/api/admin/teams/${teamId}/routing-policies`, adminKey, {
-      method: "PUT",
-      body: JSON.stringify({
-        route,
-        strategy,
-        quality_scores: { gemini: Number(geminiQuality), groq: Number(groqQuality) },
-      }),
-    });
-    await refreshTeamDetails();
+    setSavingPolicy(true);
+    try {
+      await adminFetch<RoutingPolicy>(`/api/admin/teams/${teamId}/routing-policies`, adminKey, {
+        method: "PUT",
+        body: JSON.stringify({
+          route,
+          strategy,
+          quality_scores: { gemini: Number(geminiQuality), groq: Number(groqQuality) },
+        }),
+      });
+      await refreshTeamDetails();
+      flashNotice(`Saved routing policy "${route}" (${strategy}).`);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Failed to save routing policy");
+    } finally {
+      setSavingPolicy(false);
+    }
   };
 
   const handleSaveGovernance = async (e: FormEvent) => {
     e.preventDefault();
     if (!adminKey || !teamId) return;
-    const topics = topicsInput.split(",").map((t) => t.trim()).filter(Boolean);
-    await adminFetch(`/api/admin/teams/${teamId}/governance`, adminKey, {
-      method: "PUT",
-      body: JSON.stringify({
-        rpm_limit: rpmInput === "" ? null : Number(rpmInput),
-        budget_inr: budgetInrInput === "" ? null : budgetInrInput,
-        token_budget: tokenBudgetInput === "" ? null : Number(tokenBudgetInput),
-        blocked_topics: topics,
-      }),
-    });
-    await refreshTeamDetails();
+    setSavingGov(true);
+    try {
+      const topics = topicsInput.split(",").map((t) => t.trim()).filter(Boolean);
+      await adminFetch(`/api/admin/teams/${teamId}/governance`, adminKey, {
+        method: "PUT",
+        body: JSON.stringify({
+          rpm_limit: rpmInput === "" ? null : Number(rpmInput),
+          budget_inr: budgetInrInput === "" ? null : budgetInrInput,
+          token_budget: tokenBudgetInput === "" ? null : Number(tokenBudgetInput),
+          blocked_topics: topics,
+        }),
+      });
+      await refreshTeamDetails();
+      await refreshCore();
+      flashNotice("Saved RPM, budgets, and blocked-topic policy.");
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Failed to save governance policy");
+    } finally {
+      setSavingGov(false);
+    }
   };
 
   const handleCreatePrompt = async (e: FormEvent) => {
     e.preventDefault();
     if (!adminKey || !teamId) return;
-    await adminFetch(`/api/admin/teams/${teamId}/prompts`, adminKey, {
-      method: "POST",
-      body: JSON.stringify({ slug: newSlug, system_template: newSysPrompt, activate: true }),
-    });
-    await refreshTeamDetails();
+    try {
+      const res = await adminFetch<{ slug: string; version: number }>(
+        `/api/admin/teams/${teamId}/prompts`,
+        adminKey,
+        { method: "POST", body: JSON.stringify({ slug: newSlug.trim(), system_template: newSysPrompt, activate: true }) },
+      );
+      setEvalPromptSlug(res.slug);
+      await refreshTeamDetails();
+      flashNotice(`Created & activated prompt ${res.slug}@v${res.version}.`);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Failed to create prompt");
+    }
   };
 
   const handlePromote = async (slug: string, version: number) => {
     if (!adminKey || !teamId) return;
-    await adminFetch(`/api/admin/teams/${teamId}/prompts/${slug}/promote`, adminKey, {
-      method: "POST",
-      body: JSON.stringify({ version }),
-    });
-    await refreshTeamDetails();
+    try {
+      await adminFetch(`/api/admin/teams/${teamId}/prompts/${slug}/promote`, adminKey, {
+        method: "POST",
+        body: JSON.stringify({ version }),
+      });
+      await refreshTeamDetails();
+      flashNotice(`Promoted ${slug} to v${version} (live immediately, no restart).`);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Failed to promote prompt");
+    }
+  };
+
+  const handleCreateDataset = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!adminKey || !teamId) return;
+    try {
+      const parsed = JSON.parse(dsCasesJson) as Array<{ input_text: string; expected_output: string }>;
+      const ds = await adminFetch<{ id: string; name: string; case_count: number }>(
+        `/api/admin/teams/${teamId}/eval-datasets`,
+        adminKey,
+        { method: "POST", body: JSON.stringify({ name: dsName.trim(), cases: parsed }) },
+      );
+      setEvalDatasetId(ds.id);
+      await refreshTeamDetails();
+      flashNotice(`Created dataset "${ds.name}" with ${ds.case_count} case(s).`);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Invalid dataset JSON or request failed");
+    }
+  };
+
+  const handleRunEvaluation = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!adminKey || !teamId || !evalDatasetId || !evalPromptSlug) return;
+    const models: string[] = [];
+    if (evalUseGemini) models.push("gemini-3.5-flash-lite");
+    if (evalUseGroq) models.push("openai/gpt-oss-20b");
+    if (!models.length) {
+      setAdminError("Select at least one model to evaluate.");
+      return;
+    }
+    const versions = evalVersions
+      .split(",")
+      .map((s) => Number(s.trim().replace(/^v/i, "")))
+      .filter((n) => Number.isInteger(n) && n >= 1);
+    if (!versions.length) {
+      setAdminError("Enter one or more prompt version numbers (e.g. 1, 2).");
+      return;
+    }
+    try {
+      const ev = await adminFetch<{ id: string; total_cases: number }>(
+        `/api/admin/teams/${teamId}/evaluations`,
+        adminKey,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            dataset_id: evalDatasetId,
+            prompt_versions: versions.map((v) => ({ prompt_slug: evalPromptSlug, version: v })),
+            models,
+          }),
+        },
+      );
+      await refreshTeamDetails();
+      flashNotice(`Queued evaluation job (${ev.total_cases} case runs) for eval-worker.`);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Failed to launch evaluation");
+    }
   };
 
   const handleSelectTrace = async (reqId: string) => {
     if (!adminKey) return;
-    const detail = await adminFetch<TraceItem>(`/api/admin/traces/${reqId}`, adminKey);
-    setSelectedTrace(detail);
+    try {
+      const detail = await adminFetch<TraceItem>(`/api/admin/traces/${reqId}`, adminKey);
+      setSelectedTrace(detail);
+    } catch (err) {
+      setAdminError(err instanceof Error ? err.message : "Failed to load trace detail");
+    }
+  };
+
+  const buildCurl = () => {
+    const hdrs = [`-H "Content-Type: application/json"`, `-H "Authorization: Bearer $TOMATO_API_KEY"`];
+    if (pgRoute && pgRoute !== "default") hdrs.push(`-H "X-Tomato-Route: ${pgRoute}"`);
+    if (pgChaos) hdrs.push(`-H "X-Tomato-Chaos: fail-provider=${pgChaos}"`);
+    if (pgPromptSlug) hdrs.push(`-H "X-Tomato-Prompt: ${pgPromptSlug}"`);
+    if (pgPromptVersion) hdrs.push(`-H "X-Tomato-Prompt-Version: ${pgPromptVersion}"`);
+    const body = JSON.stringify({ model: pgModel, stream: pgStream, messages: [{ role: "user", content: pgMessage }] });
+    return `curl ${pgStream ? "-N " : "-sS "}-X POST "${window.location.origin}/v1/chat/completions" \\\n  ${hdrs.join(" \\\n  ")} \\\n  -d '${body}'`;
   };
 
   const handlePlayground = async (e: FormEvent) => {
@@ -390,26 +694,44 @@ export default function App() {
         "X-Tomato-Route": pgRoute,
       };
       if (pgChaos) headers["X-Tomato-Chaos"] = `fail-provider=${pgChaos}`;
+      if (pgPromptSlug.trim()) headers["X-Tomato-Prompt"] = pgPromptSlug.trim();
+      if (pgPromptVersion.trim()) headers["X-Tomato-Prompt-Version"] = pgPromptVersion.trim();
       const started = performance.now();
       const resp = await fetch("/v1/chat/completions", {
         method: "POST",
         headers,
         body: JSON.stringify({
           model: pgModel,
+          stream: pgStream,
           messages: [{ role: "user", content: pgMessage }],
         }),
       });
-      const elapsed = performance.now() - started;
-      const text = await resp.text();
-      setPgMeta(
-        `HTTP ${resp.status} · ${elapsed.toFixed(0)} ms · provider=${resp.headers.get("X-Tomato-Served-Provider") ?? "—"} · cache=${resp.headers.get("X-Tomato-Cache") ?? "miss"} · req=${resp.headers.get("X-Tomato-Request-Id") ?? "—"}`,
-      );
-      setPgOutput(text);
+      const baseMeta = `HTTP ${resp.status} · provider=${resp.headers.get("X-Tomato-Served-Provider") ?? "—"} · model=${resp.headers.get("X-Tomato-Served-Model") ?? "—"} · cache=${resp.headers.get("X-Tomato-Cache") ?? "miss"} · prompt=${resp.headers.get("X-Tomato-Prompt-Version") ?? "—"} · req=${resp.headers.get("X-Tomato-Request-Id") ?? "—"}`;
+      if (pgStream && resp.ok && resp.body) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          setPgOutput(buffer);
+        }
+        setPgMeta(`${baseMeta} · ${(performance.now() - started).toFixed(0)} ms`);
+      } else {
+        const text = await resp.text();
+        setPgOutput(text);
+        setPgMeta(`${baseMeta} · ${(performance.now() - started).toFixed(0)} ms`);
+      }
     } catch (err) {
       setPgOutput(err instanceof Error ? err.message : "Request failed");
     } finally {
       setPgBusy(false);
     }
+  };
+
+  const handleCopy = (val: string, label: string) => {
+    void navigator.clipboard.writeText(val).then(() => flashNotice(`Copied ${label} to clipboard.`));
   };
 
   return (
@@ -440,10 +762,37 @@ export default function App() {
         ))}
       </nav>
 
+      {notice && <div className="card success-banner" role="status">{notice}</div>}
+      {adminError && adminKey && <div className="card error-banner" role="alert">{adminError}</div>}
+
+      {revealedKey && (
+        <div className="card key-reveal-banner" role="alert">
+          <div className="row-between">
+            <strong>New API key for &ldquo;{revealedKey.teamName}&rdquo; — copy now (shown only once!)</strong>
+            <button type="button" className="ghost" onClick={() => setRevealedKey(null)}>Dismiss</button>
+          </div>
+          <div className="row">
+            <input readOnly value={revealedKey.rawKey} className="mono" />
+            <button type="button" onClick={() => handleCopy(revealedKey.rawKey, "API key")}>Copy key</button>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => {
+                setPgKey(revealedKey.rawKey);
+                setTab("playground");
+                flashNotice("Loaded key into Playground.");
+              }}
+            >
+              Use in Playground
+            </button>
+          </div>
+        </div>
+      )}
+
       {!adminKey && tab !== "playground" && tab !== "agent" ? (
         <form className="card login-card" onSubmit={handleLogin}>
           <h2>Admin Authentication</h2>
-          <p className="note">Enter <code>ADMIN_API_KEY</code> to load live metrics, governance, prompts, evaluations, and traces. Kept in page memory only (never stored in browser storage).</p>
+          <p className="note">Enter <code>ADMIN_API_KEY</code> to manage teams, API keys, budgets, routing policies, prompts, evaluations, and traces. Kept in page memory only (never stored in browser storage).</p>
           <div className="row">
             <input
               type="password"
@@ -457,18 +806,61 @@ export default function App() {
         </form>
       ) : null}
 
-      {adminError && adminKey && <div className="card error-banner">{adminError}</div>}
-
-      {adminKey && teams.length > 0 && tab !== "playground" && tab !== "agent" && (
+      {adminKey && tab !== "playground" && tab !== "agent" && (
         <div className="team-bar">
-          <label>
-            Active team:
-            <select value={teamId} onChange={(e) => setTeamId(e.target.value)}>
-              {teams.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-            </select>
-          </label>
-          <button type="button" className="ghost" onClick={() => { void refreshCore(); void refreshTeamDetails(); }}>Refresh</button>
+          <div className="row" style={{ alignItems: "center", flex: 1 }}>
+            {teams.length > 0 ? (
+              <label style={{ flexDirection: "row", alignItems: "center", gap: 8, margin: 0 }}>
+                Active team:
+                <select value={teamId} onChange={(e) => setTeamId(e.target.value)}>
+                  {teams.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} ({t.rpm_limit ?? "∞"} RPM · {t.budget_inr ? `₹${t.budget_inr}` : "∞ budget"} · {t.active_api_keys} key{t.active_api_keys === 1 ? "" : "s"})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <span className="note" style={{ margin: 0 }}>
+                {loadingCore ? "Loading teams…" : "No teams yet — create your first team to begin."}
+              </span>
+            )}
+          </div>
+          <div className="row" style={{ flex: "none" }}>
+            <button type="button" onClick={() => setShowCreateTeam((v) => !v)}>
+              {showCreateTeam ? "Close form" : "+ New team"}
+            </button>
+            <button type="button" className="ghost" onClick={() => { void refreshCore(); void refreshTeamDetails(); }} disabled={loadingCore}>
+              {loadingCore ? "Refreshing…" : "Refresh"}
+            </button>
+            <button type="button" className="ghost" onClick={handleLogout}>Lock</button>
+          </div>
         </div>
+      )}
+
+      {adminKey && showCreateTeam && tab !== "playground" && tab !== "agent" && (
+        <form className="card form-stack" style={{ marginBottom: 16 }} onSubmit={(e) => void handleCreateTeam(e)}>
+          <h2>Create Team &amp; Initial API Key</h2>
+          <div className="row">
+            <label>Team name<input value={newTeamName} onChange={(e) => setNewTeamName(e.target.value)} placeholder="e.g. checkout-team" required maxLength={120} /></label>
+            <label>Default strategy
+              <select value={newTeamStrategy} onChange={(e) => setNewTeamStrategy(e.target.value as Strategy)}>
+                <option value="cheapest">cheapest</option>
+                <option value="fastest">fastest</option>
+                <option value="best_quality">best_quality</option>
+              </select>
+            </label>
+          </div>
+          <div className="row">
+            <label>RPM limit<input type="number" min="0" value={newTeamRpm} onChange={(e) => setNewTeamRpm(e.target.value)} placeholder="unlimited" /></label>
+            <label>INR budget<input type="number" min="0" step="0.01" value={newTeamBudgetInr} onChange={(e) => setNewTeamBudgetInr(e.target.value)} placeholder="unlimited" /></label>
+            <label>Token budget<input type="number" min="0" value={newTeamTokenBudget} onChange={(e) => setNewTeamTokenBudget(e.target.value)} placeholder="unlimited" /></label>
+          </div>
+          <label>Blocked topics (comma separated)
+            <input value={newTeamTopics} onChange={(e) => setNewTeamTopics(e.target.value)} placeholder="e.g. medical advice, insider trading" />
+          </label>
+          <button type="submit" disabled={creatingTeam}>{creatingTeam ? "Creating…" : "Create team & generate API key"}</button>
+        </form>
       )}
 
       {tab === "overview" && adminKey && (
@@ -535,6 +927,35 @@ export default function App() {
 
       {tab === "governance" && adminKey && (
         <div className="grid-two">
+          <section className="card span-two">
+            <div className="row-between">
+              <h2>API Keys for Active Team</h2>
+              <button type="button" onClick={() => void handleGenerateKey()} disabled={!teamId}>+ Generate API key</button>
+            </div>
+            <p className="note">Raw API keys are shown once on creation and persisted only as HMAC-SHA256 digests.</p>
+            {apiKeys.length > 0 ? (
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Prefix</th><th>Status</th><th>Created</th><th>Action</th></tr></thead>
+                  <tbody>
+                    {apiKeys.map((k) => (
+                      <tr key={k.id}>
+                        <td className="mono">{k.key_prefix}…</td>
+                        <td><span className={`badge ${k.revoked ? "error" : "ok"}`}>{k.revoked ? "revoked" : "active"}</span></td>
+                        <td className="mono">{k.created_at ? k.created_at.slice(0, 19).replace("T", " ") : "—"}</td>
+                        <td>
+                          {!k.revoked && (
+                            <button type="button" className="ghost" onClick={() => void handleRevokeKey(k.id, k.key_prefix)}>Revoke</button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : <p className="empty">No API keys found for this team.</p>}
+          </section>
+
           <form className="card form-stack" onSubmit={(e) => void handleSavePolicy(e)}>
             <h2>Routing Policy</h2>
             <label>Route name<input value={route} onChange={(e) => setRoute(e.target.value)} required /></label>
@@ -546,10 +967,10 @@ export default function App() {
               </select>
             </label>
             <div className="row">
-              <label>Gemini quality<input type="number" min="0" max="1" step="0.01" value={geminiQuality} onChange={(e) => setGeminiQuality(e.target.value)} /></label>
-              <label>Groq quality<input type="number" min="0" max="1" step="0.01" value={groqQuality} onChange={(e) => setGroqQuality(e.target.value)} /></label>
+              <label>Gemini quality (0–1)<input type="number" min="0" max="1" step="0.01" value={geminiQuality} onChange={(e) => setGeminiQuality(e.target.value)} /></label>
+              <label>Groq quality (0–1)<input type="number" min="0" max="1" step="0.01" value={groqQuality} onChange={(e) => setGroqQuality(e.target.value)} /></label>
             </div>
-            <button type="submit">Save route policy</button>
+            <button type="submit" disabled={savingPolicy || !teamId}>{savingPolicy ? "Saving…" : "Save route policy"}</button>
             <p className="note">Active routes: {policies.map((p) => `${p.route} (${p.strategy})`).join(", ") || "none"}</p>
           </form>
 
@@ -563,7 +984,7 @@ export default function App() {
             <label>Blocked topics (comma separated)
               <input value={topicsInput} onChange={(e) => setTopicsInput(e.target.value)} placeholder="e.g. medical advice, insider trading" />
             </label>
-            <button type="submit">Save governance policy</button>
+            <button type="submit" disabled={savingGov || !teamId}>{savingGov ? "Saving…" : "Save governance policy"}</button>
             {gov && (
               <div className="mini-stats">
                 <span>Period: <strong>{gov.budget_period}</strong></span>
@@ -632,7 +1053,7 @@ export default function App() {
             <div className="kpi"><span>Bypasses</span><strong>{cacheData?.bypasses ?? 0}</strong></div>
             <div className="kpi"><span>Hit Rate</span><strong>{fmtPct(cacheData?.hit_rate)}</strong></div>
             <div className="kpi"><span>Active Entries</span><strong>{cacheData?.active_entries ?? 0}</strong></div>
-            <div className="kpi"><span>Exact Latency</span><strong>{fmtMs(cacheData?.avg_exact_latency_ms)}</strong></div>
+            <div className="kpi"><span>Semantic Latency</span><strong>{fmtMs(cacheData?.avg_semantic_latency_ms)}</strong></div>
             <div className="kpi"><span>Ref Saved (INR)</span><strong>₹{cacheData?.saved_reference_inr ?? "0.000000"}</strong></div>
           </div>
         </section>
@@ -640,16 +1061,25 @@ export default function App() {
 
       {tab === "prompts" && adminKey && (
         <div className="grid-stack">
-          <form className="card form-stack" onSubmit={(e) => void handleCreatePrompt(e)}>
-            <h2>Create Immutable Prompt Version</h2>
-            <div className="row">
+          <div className="grid-two">
+            <form className="card form-stack" onSubmit={(e) => void handleCreatePrompt(e)}>
+              <h2>Create Immutable Prompt Version</h2>
               <label>Slug<input value={newSlug} onChange={(e) => setNewSlug(e.target.value)} required /></label>
-            </div>
-            <label>System template (use <code>{"{var}"}</code> placeholders)
-              <textarea rows={3} value={newSysPrompt} onChange={(e) => setNewSysPrompt(e.target.value)} required />
-            </label>
-            <button type="submit">Create &amp; activate new version</button>
-          </form>
+              <label>System template (use <code>{"{var}"}</code> placeholders)
+                <textarea rows={4} value={newSysPrompt} onChange={(e) => setNewSysPrompt(e.target.value)} required />
+              </label>
+              <button type="submit" disabled={!teamId}>Create &amp; activate new version</button>
+            </form>
+
+            <form className="card form-stack" onSubmit={(e) => void handleCreateDataset(e)}>
+              <h2>Create Evaluation Dataset</h2>
+              <label>Dataset name<input value={dsName} onChange={(e) => setDsName(e.target.value)} required /></label>
+              <label>Cases (JSON array)
+                <textarea rows={4} className="mono" value={dsCasesJson} onChange={(e) => setDsCasesJson(e.target.value)} required />
+              </label>
+              <button type="submit" disabled={!teamId}>Save dataset</button>
+            </form>
+          </div>
 
           <section className="card">
             <h2>Registered Prompts</h2>
@@ -673,11 +1103,31 @@ export default function App() {
             )) : <p className="empty">No prompts created for this team yet.</p>}
           </section>
 
+          <form className="card form-stack" onSubmit={(e) => void handleRunEvaluation(e)}>
+            <h2>Launch Evaluation Job</h2>
+            <p className="note">Runs through the Tomato gateway with cache bypass (`eval-worker`). Ensure `EVAL_RUNNER_API_KEY` belongs to this team.</p>
+            <div className="row">
+              <label>Dataset
+                <select value={evalDatasetId} onChange={(e) => setEvalDatasetId(e.target.value)}>
+                  <option value="">Select dataset…</option>
+                  {datasets.map((ds) => <option key={ds.id} value={ds.id}>{ds.name} ({ds.case_count} cases)</option>)}
+                </select>
+              </label>
+              <label>Prompt slug<input value={evalPromptSlug} onChange={(e) => setEvalPromptSlug(e.target.value)} placeholder="e.g. assistant" required /></label>
+              <label>Versions (comma separated)<input value={evalVersions} onChange={(e) => setEvalVersions(e.target.value)} placeholder="1, 2" required /></label>
+            </div>
+            <div className="row">
+              <label className="check-label"><input type="checkbox" checked={evalUseGemini} onChange={(e) => setEvalUseGemini(e.target.checked)} /> gemini-3.5-flash-lite</label>
+              <label className="check-label"><input type="checkbox" checked={evalUseGroq} onChange={(e) => setEvalUseGroq(e.target.checked)} /> openai/gpt-oss-20b</label>
+            </div>
+            <button type="submit" disabled={!evalDatasetId || !evalPromptSlug}>Queue evaluation job</button>
+          </form>
+
           <section className="card">
             <h2>Evaluation Comparison Reports</h2>
             {evals.length ? evals.map((ev) => (
               <div key={ev.id} className="eval-block">
-                <p><strong>{ev.status.toUpperCase()}</strong> ({ev.completed_cases}/{ev.total_cases} cases)</p>
+                <p><strong>{ev.status.toUpperCase()}</strong> ({ev.completed_cases}/{ev.total_cases} cases){ev.error_message ? ` — ${ev.error_message}` : ""}</p>
                 <div className="table-wrap">
                   <table>
                     <thead><tr><th>Prompt</th><th>Requested Model</th><th>Accuracy</th><th>Avg Latency</th><th>Ref Cost (INR)</th><th>Failures</th><th>Mismatches</th></tr></thead>
@@ -705,11 +1155,28 @@ export default function App() {
       {tab === "traces" && adminKey && (
         <div className="grid-stack">
           <section className="card">
-            <h2>Recent Request Traces (Async Redis Streams Pipeline)</h2>
+            <div className="row-between" style={{ marginBottom: 12 }}>
+              <h2 style={{ margin: 0 }}>Recent Request Traces (Async Redis Streams Pipeline)</h2>
+              <div className="row" style={{ flex: "none" }}>
+                <select value={traceStatusFilter} onChange={(e) => setTraceStatusFilter(e.target.value)}>
+                  <option value="">All statuses</option>
+                  <option value="ok">ok</option>
+                  <option value="cache_hit">cache_hit</option>
+                  <option value="rate_limited">rate_limited</option>
+                  <option value="blocked">blocked</option>
+                  <option value="error">error</option>
+                </select>
+                <select value={traceProviderFilter} onChange={(e) => setTraceProviderFilter(e.target.value)}>
+                  <option value="">All providers</option>
+                  <option value="gemini">gemini</option>
+                  <option value="groq">groq</option>
+                </select>
+              </div>
+            </div>
             {traces.length ? (
               <div className="table-wrap">
                 <table>
-                  <thead><tr><th>Request ID</th><th>Route / Policy</th><th>Provider / Model</th><th>Status</th><th>Latency</th><th>Cache</th><th>Prompt</th></tr></thead>
+                  <thead><tr><th>Request ID</th><th>Route / Policy</th><th>Provider / Model</th><th>Status</th><th>Latency</th><th>Overhead</th><th>Cache</th><th>Prompt</th></tr></thead>
                   <tbody>
                     {traces.map((tr) => (
                       <tr key={tr.request_id} className="clickable" onClick={() => void handleSelectTrace(tr.request_id)}>
@@ -718,6 +1185,7 @@ export default function App() {
                         <td className="mono">{tr.provider ?? "—"} / {tr.model ?? "—"}</td>
                         <td><span className={`badge ${tr.status}`}>{tr.status} ({tr.status_code})</span></td>
                         <td>{fmtMs(tr.total_latency_ms)}</td>
+                        <td>{fmtMs(tr.gateway_overhead_ms)}</td>
                         <td>{tr.cache_hit ? tr.cache_match_type : "miss"}</td>
                         <td className="mono">{tr.prompt_version ?? "—"}</td>
                       </tr>
@@ -725,7 +1193,7 @@ export default function App() {
                   </tbody>
                 </table>
               </div>
-            ) : <p className="empty">No persisted traces yet.</p>}
+            ) : <p className="empty">No persisted traces match the current filters.</p>}
           </section>
 
           {selectedTrace && (
@@ -733,6 +1201,14 @@ export default function App() {
               <div className="row-between">
                 <h2>Trace Detail: <span className="mono">{selectedTrace.request_id}</span></h2>
                 <button type="button" className="ghost" onClick={() => setSelectedTrace(null)}>Close</button>
+              </div>
+              <div className="kpi-grid" style={{ marginBottom: 12 }}>
+                <div className="kpi"><span>Provider</span><strong>{selectedTrace.provider ?? "—"}</strong></div>
+                <div className="kpi"><span>Total Latency</span><strong>{fmtMs(selectedTrace.total_latency_ms)}</strong></div>
+                <div className="kpi"><span>TTFT</span><strong>{fmtMs(selectedTrace.ttft_ms)}</strong></div>
+                <div className="kpi"><span>Overhead</span><strong>{fmtMs(selectedTrace.gateway_overhead_ms)}</strong></div>
+                <div className="kpi"><span>Tokens</span><strong>{selectedTrace.total_tokens ?? "—"}</strong></div>
+                <div className="kpi"><span>Ref Cost</span><strong>{selectedTrace.reference_cost_inr ? `₹${selectedTrace.reference_cost_inr}` : "—"}</strong></div>
               </div>
               <pre className="json-view">{JSON.stringify(selectedTrace, null, 2)}</pre>
             </section>
@@ -742,11 +1218,20 @@ export default function App() {
 
       {tab === "playground" && (
         <form className="card form-stack" onSubmit={(e) => void handlePlayground(e)}>
-          <h2>Gateway API Playground</h2>
-          <p className="note">Sends a live request directly to <code>POST /v1/chat/completions</code> through the Tomato gateway.</p>
+          <div className="row-between">
+            <h2 style={{ margin: 0 }}>Gateway API Playground</h2>
+            <button type="button" className="ghost" onClick={() => handleCopy(buildCurl(), "curl command")}>Copy curl</button>
+          </div>
+          <p className="note">Calls <code>POST /v1/chat/completions</code> directly through Tomato Gateway. Create a key in Governance (or click &ldquo;Use in Playground&rdquo; after creating a team).</p>
           <div className="row">
             <label>Team API key<input type="password" value={pgKey} onChange={(e) => setPgKey(e.target.value)} placeholder="tm_live_..." required /></label>
-            <label>Model<input value={pgModel} onChange={(e) => setPgModel(e.target.value)} /></label>
+            <label>Model
+              <select value={pgModel} onChange={(e) => setPgModel(e.target.value)}>
+                <option value="auto">auto (team policy)</option>
+                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+                <option value="openai/gpt-oss-20b">openai/gpt-oss-20b</option>
+              </select>
+            </label>
             <label>Route<input value={pgRoute} onChange={(e) => setPgRoute(e.target.value)} /></label>
             <label>Chaos header
               <select value={pgChaos} onChange={(e) => setPgChaos(e.target.value)}>
@@ -756,52 +1241,108 @@ export default function App() {
               </select>
             </label>
           </div>
+          <div className="row">
+            <label>Prompt slug (optional)<input value={pgPromptSlug} onChange={(e) => setPgPromptSlug(e.target.value)} placeholder="e.g. assistant" /></label>
+            <label>Prompt version (optional)<input value={pgPromptVersion} onChange={(e) => setPgPromptVersion(e.target.value)} placeholder="e.g. 2" /></label>
+            <label className="check-label" style={{ alignSelf: "flex-end", paddingBottom: 8 }}>
+              <input type="checkbox" checked={pgStream} onChange={(e) => setPgStream(e.target.checked)} />
+              Stream SSE incrementally
+            </label>
+          </div>
           <label>Message<textarea rows={3} value={pgMessage} onChange={(e) => setPgMessage(e.target.value)} required /></label>
-          <button type="submit" disabled={pgBusy}>{pgBusy ? "Sending…" : "Send request"}</button>
+          <button type="submit" disabled={pgBusy || !pgKey.trim()}>{pgBusy ? "Sending…" : "Send request"}</button>
           {pgMeta && <p className="mono note">{pgMeta}</p>}
           {pgOutput && <pre className="json-view">{pgOutput}</pre>}
         </form>
       )}
 
       {tab === "agent" && (
-        <form
-          className="card form-stack"
-          onSubmit={(e) => {
-            e.preventDefault();
-            setAgentBusy(true);
-            setAgentResult(null);
-            void fetch("/api/agent/chat", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                customer_id: agentCustomer,
-                message: agentMessage,
-                confirmed: agentConfirmed,
-              }),
-            })
-              .then(async (r) => setAgentResult((await r.json()) as Record<string, unknown>))
-              .catch((err: unknown) => setAgentResult({ error: err instanceof Error ? err.message : "Agent request failed" }))
-              .finally(() => setAgentBusy(false));
-          }}
-        >
-          <h2>LangGraph Refund-Resolution Reference Agent</h2>
-          <p className="note">Communicates with LLMs exclusively through Tomato&apos;s OpenAI-compatible gateway. Ownership, eligibility, explicit confirmation, and idempotent writes are enforced in application code.</p>
-          <div className="row">
-            <label>Customer ID
+        <div className="grid-stack">
+          <section className="card">
+            <div className="row-between">
+              <h2 style={{ margin: 0 }}>Customer Mock Orders</h2>
               <select value={agentCustomer} onChange={(e) => setAgentCustomer(e.target.value)}>
-                <option value="cust_asha">cust_asha (ORD-1001 damaged, ORD-1002 delivered, ORD-1003 expired)</option>
-                <option value="cust_rohan">cust_rohan (ORD-2001 damaged)</option>
+                <option value="cust_asha">cust_asha</option>
+                <option value="cust_rohan">cust_rohan</option>
               </select>
+            </div>
+            {agentOrdersErr && <p className="error">{agentOrdersErr}</p>}
+            {agentOrders.length > 0 ? (
+              <div className="table-wrap" style={{ marginTop: 10 }}>
+                <table>
+                  <thead><tr><th>Order</th><th>Items</th><th>Amount</th><th>Status</th><th>Delivered</th></tr></thead>
+                  <tbody>
+                    {agentOrders.map((o) => (
+                      <tr key={o.order_code}>
+                        <td className="mono"><strong>{o.order_code}</strong></td>
+                        <td>{o.item_summary}</td>
+                        <td className="mono">₹{o.amount_inr}</td>
+                        <td><span className={`badge ${o.status === "damaged" ? "half_open" : o.status === "refunded" ? "ok" : "closed"}`}>{o.status}</span></td>
+                        <td className="mono">{o.delivered_at ? o.delivered_at.slice(0, 10) : "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : <p className="empty">No orders loaded for {agentCustomer}.</p>}
+          </section>
+
+          <form
+            className="card form-stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setAgentBusy(true);
+              setAgentResult(null);
+              void fetch("/api/agent/chat", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  customer_id: agentCustomer,
+                  message: agentMessage,
+                  confirmed: agentConfirmed,
+                }),
+              })
+                .then(async (r) => {
+                  const body = (await r.json()) as AgentResponse;
+                  setAgentResult(body);
+                  void loadAgentOrders(agentCustomer);
+                })
+                .catch((err: unknown) => setAgentResult({ error: err instanceof Error ? err.message : "Agent request failed" }))
+                .finally(() => setAgentBusy(false));
+            }}
+          >
+            <h2>LangGraph Refund-Resolution Reference Agent</h2>
+            <p className="note">Communicates with LLMs exclusively through Tomato&apos;s OpenAI-compatible gateway. Ownership, eligibility, explicit confirmation, and idempotent writes are enforced in application code.</p>
+            <label>Customer message<textarea rows={3} value={agentMessage} onChange={(e) => setAgentMessage(e.target.value)} required /></label>
+            <label className="check-label">
+              <input type="checkbox" checked={agentConfirmed} onChange={(e) => setAgentConfirmed(e.target.checked)} />
+              I explicitly confirm issuing a refund if eligible
             </label>
-          </div>
-          <label>Customer message<textarea rows={3} value={agentMessage} onChange={(e) => setAgentMessage(e.target.value)} required /></label>
-          <label style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <input type="checkbox" checked={agentConfirmed} onChange={(e) => setAgentConfirmed(e.target.checked)} />
-            I explicitly confirm issuing a refund if eligible
-          </label>
-          <button type="submit" disabled={agentBusy}>{agentBusy ? "Running agent…" : "Run refund agent"}</button>
-          {agentResult && <pre className="json-view">{JSON.stringify(agentResult, null, 2)}</pre>}
-        </form>
+            <button type="submit" disabled={agentBusy}>{agentBusy ? "Running agent…" : "Run refund agent"}</button>
+
+            {agentResult?.detail && <div className="error-banner card">{agentResult.detail}</div>}
+            {agentResult?.error && <div className="error-banner card">{agentResult.error}</div>}
+            {agentResult?.answer && (
+              <div className="agent-answer">
+                <strong>Agent response:</strong>
+                <p>{agentResult.answer}</p>
+                {agentResult.gateway_request_ids && agentResult.gateway_request_ids.length > 0 && (
+                  <p className="mono note">Gateway traces: {agentResult.gateway_request_ids.join(", ")}</p>
+                )}
+              </div>
+            )}
+            {agentResult?.tool_executions && agentResult.tool_executions.length > 0 && (
+              <div className="version-list">
+                {agentResult.tool_executions.map((te, idx) => (
+                  <div key={`${te.tool}-${idx}`} className="version-row" style={{ flexDirection: "column", alignItems: "flex-start" }}>
+                    <strong>{idx + 1}. {te.tool}({JSON.stringify(te.arguments)})</strong>
+                    <span className="mono">{JSON.stringify(te.result)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </form>
+        </div>
       )}
     </main>
   );

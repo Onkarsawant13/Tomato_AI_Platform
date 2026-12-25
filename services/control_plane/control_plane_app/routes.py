@@ -25,6 +25,7 @@ from tomato_shared.models import (
 )
 from tomato_shared.prompts import PromptError, create_prompt_with_version, promote_prompt_version
 from tomato_shared.schemas import (
+    AdminTeamCreateRequest,
     EvalDatasetCreateRequest,
     EvalTeamRequest,
     EvaluationCreateRequest,
@@ -97,10 +98,144 @@ async def put_routing_policy(
 async def list_admin_teams(
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_session),
-) -> dict[str, list[dict[str, str]]]:
+) -> dict[str, list[dict[str, object]]]:
     _require_admin(authorization)
-    teams = await session.scalars(select(Team).order_by(Team.name))
-    return {"teams": [{"id": str(team.id), "name": team.name} for team in teams]}
+    teams = (await session.scalars(select(Team).order_by(desc(Team.created_at), Team.name))).all()
+    key_rows = (
+        await session.execute(
+            select(ApiKey.team_id, ApiKey.revoked, func.count(ApiKey.id)).group_by(
+                ApiKey.team_id, ApiKey.revoked
+            )
+        )
+    ).all()
+    active_counts: dict[uuid.UUID, int] = {}
+    revoked_counts: dict[uuid.UUID, int] = {}
+    for t_id, is_revoked, cnt in key_rows:
+        if is_revoked:
+            revoked_counts[t_id] = int(cnt)
+        else:
+            active_counts[t_id] = int(cnt)
+    return {
+        "teams": [
+            {
+                "id": str(team.id),
+                "name": team.name,
+                "rpm_limit": team.rpm_limit,
+                "budget_inr": micro_inr_to_inr_str(inr_to_micro_inr(team.budget_inr)),
+                "token_budget": team.token_budget,
+                "blocked_topics": team.blocked_topics,
+                "active_api_keys": active_counts.get(team.id, 0),
+                "revoked_api_keys": revoked_counts.get(team.id, 0),
+                "created_at": team.created_at.isoformat() if team.created_at else None,
+            }
+            for team in teams
+        ]
+    }
+
+
+@router.post("/api/admin/teams", status_code=201)
+async def create_admin_team(
+    body: AdminTeamCreateRequest,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    clean_name = body.name.strip()
+    existing = await session.scalar(select(Team.id).where(Team.name == clean_name))
+    if existing is not None:
+        raise HTTPException(status_code=409, detail=f"Team '{clean_name}' already exists")
+    raw_key, key_hash, key_prefix = create_api_key(get_settings().api_key_pepper)
+    team = Team(
+        name=clean_name,
+        rpm_limit=body.rpm_limit,
+        budget_inr=body.budget_inr,
+        token_budget=body.token_budget,
+        blocked_topics=body.blocked_topics,
+    )
+    session.add(team)
+    await session.flush()
+    key_row = ApiKey(team_id=team.id, key_hash=key_hash, key_prefix=key_prefix)
+    session.add(key_row)
+    session.add(RoutingPolicy(team_id=team.id, strategy=body.default_strategy, route="default"))
+    await session.commit()
+    return {
+        "id": str(team.id),
+        "name": team.name,
+        "rpm_limit": team.rpm_limit,
+        "budget_inr": micro_inr_to_inr_str(inr_to_micro_inr(team.budget_inr)),
+        "token_budget": team.token_budget,
+        "blocked_topics": team.blocked_topics,
+        "default_strategy": body.default_strategy,
+        "key_id": str(key_row.id),
+        "key_prefix": key_prefix,
+        "api_key": raw_key,
+    }
+
+
+@router.get("/api/admin/teams/{team_id}/api-keys")
+async def list_team_api_keys(
+    team_id: uuid.UUID,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, list[dict[str, object]]]:
+    _require_admin(authorization)
+    if await session.get(Team, team_id) is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    rows = (
+        await session.scalars(
+            select(ApiKey).where(ApiKey.team_id == team_id).order_by(desc(ApiKey.created_at))
+        )
+    ).all()
+    return {
+        "api_keys": [
+            {
+                "id": str(k.id),
+                "key_prefix": k.key_prefix,
+                "revoked": k.revoked,
+                "created_at": k.created_at.isoformat() if k.created_at else None,
+            }
+            for k in rows
+        ]
+    }
+
+
+@router.post("/api/admin/teams/{team_id}/api-keys", status_code=201)
+async def create_team_api_key(
+    team_id: uuid.UUID,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    if await session.get(Team, team_id) is None:
+        raise HTTPException(status_code=404, detail="Team not found")
+    raw_key, key_hash, key_prefix = create_api_key(get_settings().api_key_pepper)
+    key_row = ApiKey(team_id=team_id, key_hash=key_hash, key_prefix=key_prefix)
+    session.add(key_row)
+    await session.commit()
+    return {
+        "id": str(key_row.id),
+        "key_prefix": key_prefix,
+        "revoked": False,
+        "api_key": raw_key,
+    }
+
+
+@router.post("/api/admin/teams/{team_id}/api-keys/{key_id}/revoke")
+async def revoke_team_api_key(
+    team_id: uuid.UUID,
+    key_id: uuid.UUID,
+    authorization: str | None = Header(default=None),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    _require_admin(authorization)
+    key_row = await session.scalar(
+        select(ApiKey).where(ApiKey.id == key_id, ApiKey.team_id == team_id)
+    )
+    if key_row is None:
+        raise HTTPException(status_code=404, detail="API key not found for team")
+    key_row.revoked = True
+    await session.commit()
+    return {"id": str(key_row.id), "key_prefix": key_row.key_prefix, "revoked": True}
 
 
 @router.get("/api/admin/providers/health")
@@ -147,6 +282,7 @@ async def create_eval_team(
         name=f"eval-{uuid.uuid4().hex}",
         rpm_limit=config.rpm,
         budget_inr=config.budget_inr,
+        token_budget=config.token_budget,
         blocked_topics=config.blocked_topics,
     )
     session.add(team)

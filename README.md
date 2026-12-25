@@ -2,6 +2,14 @@
 
 Independent, production-style OpenAI-compatible internal LLM gateway, control plane, async observability pipeline, prompt/evaluation platform, and LangGraph refund-resolution reference agent built for the **AccioJob AI Engineer Hackathon**.
 
+## Live Deployment
+
+- **Public Gateway & Evaluator URL:** https://13-233-126-24.sslip.io
+- **Admin Dashboard:** https://13-233-126-24.sslip.io/dashboard/
+- **GitHub Repository:** https://github.com/Onkarsawant13/Tomato_AI_Platform
+- **Host:** AWS EC2 `c7i-flex.large` (`ap-south-1` Mumbai, Ubuntu 24.04 LTS, 64 GB encrypted `gp3`, Caddy HTTPS TLS)
+- **Evaluator Contract:** `POST /v1/chat/completions`, `POST /api/eval/team`, `GET /api/eval/providers`
+
 ## Architecture
 
 ```text
@@ -141,7 +149,7 @@ All numbers below were measured directly in this workspace — nothing is fabric
 
 | Check | Result |
 | --- | --- |
-| `.\.venv311\Scripts\python.exe -m pytest -q` (final after Phase 9) | **71 passed, 4 skipped** (2 live-provider smoke tests + 2 local Redis integration tests) |
+| `.\.venv311\Scripts\python.exe -m pytest -q` (final after audit fixes) | **73 passed, 4 skipped** (2 live-provider smoke tests + 2 local Redis integration tests) |
 | CI deadline reliability loop (10 runs) | **10/10 passed** |
 | `npm --prefix frontend run build` | Passed (`tsc -b && vite build`, 29 modules, ~1.29 s) |
 | `docker compose config --quiet` | Exit code 0 (valid Compose config) |
@@ -191,8 +199,10 @@ All numbers below were measured directly in this workspace — nothing is fabric
 
 ## Known Limitations & Free-Tier Constraints
 
-- Public cloud deployment has **not** been deployed in this environment (requires choosing a free host + TLS termination + runtime secrets). All Docker/Nginx assets are ready.
+- Deployed live on AWS EC2 (`ap-south-1` Mumbai) at https://13-233-126-24.sslip.io behind Caddy HTTPS TLS. Provision `TOMATO_AGENT_API_KEY` and `EVAL_RUNNER_API_KEY` in `.env` on the EC2 host to enable live refund-agent chat and background evaluations.
 - Blocked-topic detection uses Unicode NFKC normalization, casefolding, and word-boundary matching; it can miss paraphrased or heavily obfuscated phrasing.
 - Semantic cache requires local Hugging Face weights (`all-MiniLM-L6-v2`) to be pre-cached on disk; without weights, the gateway gracefully falls back to exact-match caching.
 - Free-tier provider quotas limit concurrent live LLM benchmarks and automated evaluation dataset sizes.
 - Actual billed cost fields remain `null` unless real provider billing exports are ingested.
+- A/B routing (`packages/tomato_shared/ab_routing.py`) and shadow traffic safety (`packages/tomato_shared/shadow.py`) are **unit-tested helper modules**, not yet wired into live gateway online comparison reports.
+- `GET /api/agent/orders` serves seeded mock storefront orders for demo convenience (no real customer PII).
