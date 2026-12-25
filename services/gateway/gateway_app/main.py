@@ -75,7 +75,8 @@ async def readiness() -> dict[str, str]:
             await session.execute(text("SELECT 1"))
     except Exception as exc:
         raise HTTPException(status_code=503, detail="database unavailable") from exc
-    return {"status": "ready"}
+    embedder_status = "loaded" if getattr(app.state, "embedder", None) is not None else "unavailable"
+    return {"status": "ready", "semantic_cache_embedder": embedder_status}
 
 
 @app.get("/api/health")

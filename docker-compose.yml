@@ -184,6 +184,27 @@ services:
       retries: 10
     restart: unless-stopped
 
+  mcp-server:
+    build:
+      context: .
+      dockerfile: services/mcp_server/Dockerfile
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      API_KEY_PEPPER: ${API_KEY_PEPPER:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   dashboard:
     build:
       context: ./frontend

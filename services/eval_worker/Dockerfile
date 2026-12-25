@@ -1,16 +1,10 @@
 FROM python:3.11-slim
-
-WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-
+WORKDIR /app
 COPY pyproject.toml ./
-COPY packages ./packages
-COPY services/eval_worker ./services/eval_worker
 COPY alembic.ini ./
-
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir . && \
-    pip install --no-cache-dir -e ./packages
-
+COPY packages ./packages
+COPY services ./services
+RUN pip install --no-cache-dir .
 ENV PYTHONPATH=/app/packages:/app/services/eval_worker
 CMD ["python", "-m", "eval_worker_app.runner"]
